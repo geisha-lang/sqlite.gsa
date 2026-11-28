@@ -26,20 +26,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang & SQLite3 dev library (Linux)
+      - name: Install Clang, Z3 & SQLite3 dev library (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang pkg-config libsqlite3-dev xz-utils curl ca-certificates
+          sudo apt-get install -y clang pkg-config libsqlite3-dev xz-utils curl ca-certificates z3
 
-      - name: Ensure xz is installed (macOS)
+      - name: Ensure xz & Z3 are installed (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           command -v xz >/dev/null 2>&1 || brew install xz
+          command -v z3 >/dev/null 2>&1 || brew install z3
 
       - name: Resolve Geisha compiler commit
         id: geisha-rev
@@ -58,7 +59,9 @@ jobs:
         if: steps.cache-geisha.outputs.cache-hit != 'true'
         run: |
           SRC="$(mktemp -d)"
-          git clone --depth 1 https://github.com/geisha-lang/geisha.gsa.git "$SRC"
+          git init "$SRC"
+          git -C "$SRC" fetch --depth 1 https://github.com/geisha-lang/geisha.gsa.git "${{ steps.geisha-rev.outputs.sha }}"
+          git -C "$SRC" checkout --detach FETCH_HEAD
           make -C "$SRC" runtime stage1 stage2
           mkdir -p "$HOME/.geisha/bin" "$HOME/.geisha/lib"
           cp "$SRC/build/geisha2" "$HOME/.geisha/bin/geisha"
@@ -68,11 +71,15 @@ jobs:
       - name: Add Geisha to PATH
         run: echo "$HOME/.geisha/bin" >> "$GITHUB_PATH"
 
-      - name: Typecheck, docs & SQLite test suite (default + stress GC)
+      - name: Typecheck, verify, docs & SQLite test suite (default + stress GC)
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           geisha check
+          geisha verify
+          geisha fetch
+          SQL_SRC="$(find "$HOME/.geisha/cache/p" -maxdepth 1 -type d -name 'sql-*' | head -n 1)/src"
+          geisha verify --pkg sqlite=src --pkg "sql=${SQL_SRC}" --dep sqlite:sql=sql --src-root src tests/spec.gsa
           geisha doc sqlite >/dev/null
           geisha test
           GEISHA_GC_HEAP_WORDS=4096 geisha test
