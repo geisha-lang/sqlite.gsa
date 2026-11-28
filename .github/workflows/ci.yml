@@ -26,12 +26,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang, Z3 & SQLite3 dev library (Linux)
+      - name: Install Clang, Z3 (4.13+) & SQLite3 dev library (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang pkg-config libsqlite3-dev xz-utils curl ca-certificates z3
+          sudo apt-get install -y clang pkg-config libsqlite3-dev xz-utils curl ca-certificates python3-pip
+          python3 -m pip install --break-system-packages z3-solver || python3 -m pip install z3-solver
+          Z3_SCRIPTS="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts", "posix_user"))')"
+          if [ -x "$Z3_SCRIPTS/z3" ]; then echo "$Z3_SCRIPTS" >> "$GITHUB_PATH"; fi
+          if [ -x "$HOME/.local/bin/z3" ]; then echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
+          export PATH="$Z3_SCRIPTS:$HOME/.local/bin:$PATH"
+          command -v z3
+          z3 --version
 
       - name: Ensure xz & Z3 are installed (macOS)
         if: runner.os == 'macOS'
@@ -78,11 +85,30 @@ jobs:
           geisha check
           geisha verify
           geisha fetch
-          SQL_SHA="$(awk -F'"' '/sha256 =/ {print substr($2,1,12); exit}' geisha.lock)"
-          SQL_REV="$(awk -F'"' '/rev =/ {print substr($2,1,8); exit}' geisha.lock)"
-          SQL_SRC="$(ls -d "$HOME"/.geisha/cache/p/sql-*"$SQL_SHA"*/src 2>/dev/null | head -n 1)"
-          [ -n "$SQL_SRC" ] || SQL_SRC="$(ls -d "$HOME"/.geisha/cache/p/sql-*"$SQL_REV"*/src 2>/dev/null | head -n 1)"
-          [ -n "$SQL_SRC" ] || SQL_SRC="$(ls -d "$HOME"/.geisha/cache/p/sql-*/src | head -n 1)"
+          eval "$(python3 - <<'PY'
+          import re, pathlib
+          text = pathlib.Path("geisha.lock").read_text(encoding="utf-8")
+          blocks = re.split(r'(?m)^\[\[(?:pkg|package)\]\]\s*$', text)
+          sha_p = rev_p = ""
+          for blk in blocks:
+              if re.search(r'(?m)^name\s*=\s*"sql"\s*$', blk):
+                  m_sha = re.search(r'(?m)^sha256\s*=\s*"([0-9a-fA-F]+)"', blk)
+                  m_rev = re.search(r'(?m)^rev\s*=\s*"([0-9a-fA-F]+)"', blk)
+                  sha_p = m_sha.group(1)[:12] if m_sha else ""
+                  rev_p = m_rev.group(1)[:8] if m_rev else ""
+                  break
+          print(f'SQL_SHA="{sha_p}"')
+          print(f'SQL_REV="{rev_p}"')
+          PY
+          )"
+          SQL_SRC=""
+          if [ -n "$SQL_SHA" ]; then
+            SQL_SRC="$(ls -d "$HOME"/.geisha/cache/p/sql-*"$SQL_SHA"*/src 2>/dev/null | head -n 1)"
+          fi
+          if [ -z "$SQL_SRC" ] && [ -n "$SQL_REV" ]; then
+            SQL_SRC="$(ls -d "$HOME"/.geisha/cache/p/sql-*"$SQL_REV"*/src 2>/dev/null | head -n 1)"
+          fi
+          [ -n "$SQL_SRC" ] && [ -d "$SQL_SRC" ] || { echo "locked sql package not found in cache (sha=$SQL_SHA rev=$SQL_REV)" >&2; exit 1; }
           geisha verify --pkg sqlite=src --pkg "sql=${SQL_SRC}" --dep sqlite:sql=sql --src-root src tests/spec.gsa
           geisha doc sqlite >/dev/null
           geisha test
