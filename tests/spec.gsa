@@ -7,13 +7,15 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, i64ToStr}
+use std.task.{spawn, await}
 use sys.fs.{fileExists, removeFile}
 use sys.io.eprintLn
 use sys.proc.exit
 
 use sqlite.{
-    Db, Stmt, StepRow, StepDone,
-    sqliteVersion, openDb, openMemory, openReadOnly, dbIsOpen, closeDb,
+    Db, Stmt, OpenConfig, MkOpenConfig, ReadWriteCreate, JournalMemory,
+    StepRow, StepDone,
+    sqliteVersion, openDb, openDbWith, openMemory, openReadOnly, dbIsOpen, closeDb,
     withDb, withMemoryDb, execSimple,
     lastInsertRowId, changes, totalChanges, walCheckpoint, backupTo,
     prepare, closeStmt, withStmt, stmtReset, stmtBindAll, stmtBindNamed, stmtStep,
@@ -21,10 +23,10 @@ use sqlite.{
     queryColFloatArray, queryColInt64Array, queryColStrArray,
     SqlBytes, bytesEmpty, bytesFromList, bytesLen, bytesEq,
     SqlVal, SqlNull, SqlInt, SqlFloat, SqlText, SqlBlob,
-    SqlErr, ErrConstraint, ErrInternal, ErrState, sqlErr, formatSqlErr,
+    SqlErr, ErrConstraint, ErrNotFound, ErrInternal, ErrState, ErrSyntax, sqlErr, formatSqlErr,
     ToRow, toRowFields, (:=), p,
     SqlRow, rowGet,
-    RowDecoder, (|>), succeed, col, colOpt, i64, float, text, blob,
+    RowDecoder, (|>), succeed, col, colOpt, colAt, i64, float, text, blob,
     SqlConn, execSql, queryAs, queryOne, queryOneOpt,
     execNamed, queryNamed, withTx, insertRow, upsertRow,
     migration, migrate, schemaVersion
@@ -237,13 +239,131 @@ def verifyBackup(bakPath: String): Result Void SqlErr = {
     Ok(())
 }
 
+def testAdversarialEdges(): Result Void SqlErr =
+    withMemoryDb((db) -> {
+        execSimple(db, "CREATE TABLE victims (id INTEGER PRIMARY KEY); INSERT INTO victims VALUES (1);")?;
+        // 1. Savepoint SQL injection & hyphenated identifier safety
+        let spOk = withSavepoint(db, "sp-1; DROP TABLE victims; --", () -> {
+            let _ = execSql(db, "INSERT INTO victims VALUES (?)", [p(2)])?;
+            Ok(42)
+        })?;
+        checkSql(spOk == 42, "special savepoint name succeeded")?;
+        let vCnt = queryOne(db, "SELECT COUNT(*) AS c FROM victims", Nil, succeed((x) -> x) |> col("c", i64))?;
+        checkSql(vCnt == intToI64(2), "victims table survived savepoint injection attempt")?;
+
+        // 2. Deferred FK commit failure rolls back cleanly so subsequent withTx works
+        execSimple(db, "CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE child (pid INT REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);")?;
+        let fkTxErr = withTx(db, () -> {
+            let _ = execSql(db, "INSERT INTO child VALUES (?)", [p(999)])?;
+            Ok(())
+        });
+        checkSql(match fkTxErr { Err(e) -> match e.kind { ErrConstraint -> true, _ -> false }, Ok(_) -> false }, "deferred FK commit must fail with ErrConstraint")?;
+        withTx(db, () -> {
+            let _ = execSql(db, "INSERT INTO parent VALUES (?)", [p(1)])?;
+            Ok(())
+        })?;
+
+        // 3. Deferred FK failure on top-level RELEASE SAVEPOINT also rolls back cleanly
+        let spFkErr = withSavepoint(db, "sp_fk", () -> {
+            let _ = execSql(db, "INSERT INTO child VALUES (?)", [p(888)])?;
+            Ok(())
+        });
+        checkSql(match spFkErr { Err(_) -> true, Ok(_) -> false }, "deferred FK savepoint release failed")?;
+        withTx(db, () -> {
+            let _ = execSql(db, "INSERT INTO parent VALUES (?)", [p(2)])?;
+            Ok(())
+        })?;
+
+        // 4. Multi-stmt parameterized exec rejected, `-- comment` changes=0, RETURNING drains
+        let multiRes = execSql(db, "INSERT INTO parent VALUES (?); DROP TABLE victims;", [p(3)]);
+        checkSql(match multiRes { Err(_) -> true, Ok(_) -> false }, "multi-stmt prepare must be rejected")?;
+        let commentChanges = execSql(db, "-- no-op comment", Nil)?;
+        checkSql(commentChanges == intToI64(0), "comment-only execSql must return 0 changes")?;
+        let retChanges = execSql(db, "INSERT INTO parent VALUES (?), (?) RETURNING id", [p(10), p(11)])?;
+        checkSql(retChanges == intToI64(2), "INSERT RETURNING changes == 2")?;
+
+        // 5. stmtBindNamed clears stale bindings & rejects omitted params
+        withStmt(db, "SELECT :v AS v", (st) -> {
+            stmtBindNamed(st, ["v" := 777])?;
+            let _ = stmtStep(st)?;
+            stmtReset(st)?;
+            let missingRes = stmtBindNamed(st, Nil);
+            checkSql(match missingRes { Err(_) -> true, Ok(_) -> false }, "stmtBindNamed must reject omitted parameter after reset")
+        })?;
+
+        // 6. Columnar OOB colIdx returns ErrNotFound; >32-bit Int64 -> Float exact
+        let oobRes = queryColFloatArray(db, "SELECT id FROM parent", Nil, 99);
+        checkSql(match oobRes { Err(e) -> match e.kind { ErrNotFound -> true, _ -> false }, Ok(_) -> false }, "OOB colIdx must fail with ErrNotFound")?;
+        let bigF = queryOne(db, "SELECT 3000000000 AS v", Nil, succeed((x) -> x) |> col("v", float))?;
+        checkSql(approxEq(bigF, 3000000000.0, 1.0), "3000000000 decoded as Float without 32-bit wrap")?;
+
+        // 7. Skipped historical migration rejected
+        let _ = migrate(db, [migration(2, "second", ["CREATE TABLE m2 (x INT)"])])?;
+        let skipRes = migrate(db, [migration(1, "first", ["CREATE TABLE m1 (x INT)"]), migration(2, "second", ["CREATE TABLE m2 (x INT)"])]);
+        checkSql(match skipRes { Err(_) -> true, Ok(_) -> false }, "skipped historical migration must be rejected")
+    })
+
+def verifyConcurrentWorker(rounds: Int): Int64 = {
+    let acc = cellNew(intToI64(0));
+    let i = cellNew(0);
+    while (cellGet(i) < rounds) {
+        let r = withMemoryDb((db) -> {
+            execSimple(db, "CREATE TABLE t (x INT)")?;
+            withStmt(db, "INSERT INTO t VALUES (?)", (st) -> {
+                stmtBindAll(st, [p(cellGet(i))])?;
+                let _ = stmtStep(st)?;
+                Ok(())
+            })?;
+            queryOne(db, "SELECT x FROM t", Nil, succeed((v) -> v) |> col("x", i64))
+        });
+        match r {
+            Ok(v) -> cellSet(acc, cellGet(acc) + v),
+            Err(_) -> cellSet(acc, cellGet(acc) - intToI64(1000000)),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    cellGet(acc)
+}
+
+def testConcurrentForeignPtrAdoption(): Result Void String = {
+    let t1 = spawn(() -> verifyConcurrentWorker(60));
+    let t2 = spawn(() -> verifyConcurrentWorker(60));
+    let s1 = await(t1);
+    let s2 = await(t2);
+    let expected = intToI64(59 * 60 / 2);
+    if (s1 == expected && s2 == expected) Ok(())
+    else Err("concurrent worker sum mismatch: " + i64ToStr(s1) + " vs " + i64ToStr(s2))
+}
+
+def checkReadOnlySchemaVer(unmigPath: String): Result Void SqlErr = {
+    let roUnmig = openReadOnly(unmigPath)?;
+    let ver0 = schemaVersion(roUnmig)?;
+    closeDb(roUnmig);
+    checkSql(ver0 == intToI64(0), "schemaVersion on unmigrated read-only DB == 0")
+}
+
+def checkMemJournal(memJPath: String): Result Void SqlErr = {
+    let mdb = openDbWith(memJPath, MkOpenConfig { mode: ReadWriteCreate, journal: JournalMemory, busyTimeoutMs: 1000, foreignKeys: true })?;
+    let jm = queryOne(mdb, "PRAGMA journal_mode", Nil, succeed((m) -> m) |> colAt(0, text))?;
+    closeDb(mdb);
+    checkSql(jm == "memory", "JournalMemory sets PRAGMA journal_mode = memory")
+}
+
 def testWalBackupAndGc(): Result Void String = {
     let dbPath = "/tmp/geisha_sqlite_test_main.sqlite";
     let bakPath = "/tmp/geisha_sqlite_test_backup.sqlite";
+    let unmigPath = "/tmp/geisha_sqlite_test_unmig.sqlite";
+    let memJPath = "/tmp/geisha_sqlite_test_memj.sqlite";
     let _ = removeFile(dbPath);
     let _ = removeFile(dbPath + "-wal");
     let _ = removeFile(dbPath + "-shm");
     let _ = removeFile(bakPath);
+    let _ = removeFile(unmigPath);
+    let _ = removeFile(memJPath);
+
+    mapSqlRes(withDb(unmigPath, (db) -> execSimple(db, "CREATE TABLE raw_t (x INT)")))?;
+    mapSqlRes(checkReadOnlySchemaVer(unmigPath))?;
+    mapSqlRes(checkMemJournal(memJPath))?;
 
     mapSqlRes(withDb(dbPath, (db) -> {
         execSimple(db, "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?;
@@ -266,6 +386,8 @@ def testWalBackupAndGc(): Result Void String = {
     let _ = removeFile(dbPath + "-wal");
     let _ = removeFile(dbPath + "-shm");
     let _ = removeFile(bakPath);
+    let _ = removeFile(unmigPath);
+    let _ = removeFile(memJPath);
     Ok(())
 }
 
@@ -276,8 +398,10 @@ def runAll(): Result Void String = {
     mapSqlRes(testTxAndSavepoint())?;
     mapSqlRes(testDslFoldAndColumnar())?;
     mapSqlRes(testConstraintPreparedAndDml())?;
+    mapSqlRes(testAdversarialEdges())?;
+    testConcurrentForeignPtrAdoption()?;
     testWalBackupAndGc()?;
-    printLn("  [PASS] sqlite.gsa (SQLite " + ver + "): ForeignPtr RAII, WAL, backup, BLOB, RowDecoder, Generic ToRow, DSL, migrate, columnar");
+    printLn("  [PASS] sqlite.gsa (SQLite " + ver + "): ForeignPtr RAII, WAL, backup, BLOB, RowDecoder, Generic ToRow, DSL, migrate, columnar, TSan-safe concurrency");
     Ok(())
 }
 

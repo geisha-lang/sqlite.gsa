@@ -1,9 +1,13 @@
 /*
  * Thin, GC-safe C11 shim for SQLite3 (`sqlite.gsa`).
  *
- * Uses Geisha's `gc_foreign_ptr_new` so `sqlite3*` and `sqlite3_stmt*` handles
- * are deterministically freed on explicit `close` AND safely finalized by GC
- * if dropped early (e.g., via `?` early-return) without double-free.
+ * Concurrency & GC safepoint invariant:
+ * - Blocking / SQLite C calls (`gs_sqlite_open_raw`, `gs_sqlite_prepare_raw`) run
+ *   outside `gc_foreign_ptr_new` so Geisha's `THR_BLOCKED` wrapper never races
+ *   with STW collection.
+ * - `gs_sqlite_adopt_db` / `gs_sqlite_adopt_stmt` are declared `extern noalloc`
+ *   in Geisha so they run in `THR_RUNNING` and register `ForeignPtr` cleanup
+ *   finalizers (`sqlite3_close_v2` / `sqlite3_finalize`) safely.
  */
 
 #include <sqlite3.h>
@@ -29,6 +33,7 @@ typedef struct {
 static _Thread_local int32_t g_err_code = 0;
 static _Thread_local int32_t g_err_ext = 0;
 static _Thread_local char g_err_msg[1024];
+static _Thread_local int64_t g_last_exec_changes = 0;
 
 static void set_err(int32_t code, int32_t ext, const char *msg)
 {
@@ -43,14 +48,18 @@ static void set_err(int32_t code, int32_t ext, const char *msg)
 
 static void set_db_err(sqlite3 *db, int32_t fallback_rc)
 {
+    int32_t fb_primary = fallback_rc & 0xFF;
     if (db == NULL) {
-        set_err(fallback_rc & 0xFF, fallback_rc, sqlite3_errstr(fallback_rc));
+        set_err(fb_primary, fallback_rc, sqlite3_errstr(fallback_rc));
         return;
     }
     int raw_code = sqlite3_errcode(db);
     int ext = sqlite3_extended_errcode(db);
     int primary = (raw_code != 0 ? raw_code : fallback_rc) & 0xFF;
-    const char *msg = sqlite3_errmsg(db);
+    const char *msg =
+        (raw_code != 0 && (raw_code & 0xFF) == fb_primary)
+            ? sqlite3_errmsg(db)
+            : sqlite3_errstr(fallback_rc);
     set_err(primary, ext != 0 ? ext : fallback_rc,
             msg ? msg : sqlite3_errstr(fallback_rc));
 }
@@ -68,6 +77,11 @@ int32_t gs_sqlite_last_err_ext(void)
 const char *gs_sqlite_last_err_msg(void)
 {
     return g_err_msg;
+}
+
+int64_t gs_sqlite_last_exec_changes(void)
+{
+    return g_last_exec_changes;
 }
 
 const char *gs_sqlite_libversion(void)
@@ -99,13 +113,13 @@ static void gs_sqlite_stmt_finalize(void *raw)
     free(box);
 }
 
-/* mode: 0 = ReadWriteCreate, 1 = ReadWrite, 2 = ReadOnly */
-void *gs_sqlite_open(const char *path, int32_t mode)
+/* mode: 0 = ReadWriteCreate, 1 = ReadWrite, 2 = ReadOnly. Never calls gc_* inside THR_BLOCKED. */
+void *gs_sqlite_open_raw(const char *path, int32_t mode)
 {
     set_err(0, 0, NULL);
     if (path == NULL) {
         set_err(SQLITE_MISUSE, SQLITE_MISUSE, "SQLite path is NULL");
-        return gc_foreign_ptr_new(NULL, NULL, 0);
+        return NULL;
     }
 
     int flags = SQLITE_OPEN_URI;
@@ -122,7 +136,7 @@ void *gs_sqlite_open(const char *path, int32_t mode)
     if (rc != SQLITE_OK) {
         set_db_err(db, rc);
         if (db != NULL) sqlite3_close_v2(db);
-        return gc_foreign_ptr_new(NULL, NULL, 0);
+        return NULL;
     }
 
     sqlite3_extended_result_codes(db, 1);
@@ -131,11 +145,18 @@ void *gs_sqlite_open(const char *path, int32_t mode)
     if (box == NULL) {
         sqlite3_close_v2(db);
         set_err(SQLITE_NOMEM, SQLITE_NOMEM, "out of memory allocating DB handle");
-        return gc_foreign_ptr_new(NULL, NULL, 0);
+        return NULL;
     }
     box->db = db;
     box->closed = 0;
-    return gc_foreign_ptr_new(box, gs_sqlite_db_finalize, 4096);
+    return box;
+}
+
+/* Must be called via `extern noalloc` in THR_RUNNING state. */
+void *gs_sqlite_adopt_db(void *raw)
+{
+    if (raw == NULL) return gc_foreign_ptr_new(NULL, NULL, 0);
+    return gc_foreign_ptr_new(raw, gs_sqlite_db_finalize, 4096);
 }
 
 int32_t gs_sqlite_db_is_open(void *raw)
@@ -193,20 +214,25 @@ int64_t gs_sqlite_total_changes(void *raw)
 int32_t gs_sqlite_exec_simple(void *raw, const char *sql)
 {
     set_err(0, 0, NULL);
+    g_last_exec_changes = 0;
     gs_sqlite_db_t *box = (gs_sqlite_db_t *)raw;
     if (box == NULL || box->closed || box->db == NULL || sql == NULL) {
         set_err(SQLITE_MISUSE, SQLITE_MISUSE, "invalid SQLite database or SQL");
         return SQLITE_MISUSE;
     }
+    sqlite3_int64 before_total = sqlite3_total_changes64(box->db);
     char *errmsg = NULL;
     int rc = sqlite3_exec(box->db, sql, NULL, NULL, &errmsg);
     if (rc != SQLITE_OK) {
         int raw_code = sqlite3_errcode(box->db);
         int ext = sqlite3_extended_errcode(box->db);
         int primary = (raw_code != 0 ? raw_code : rc) & 0xFF;
-        set_err(primary, ext != 0 ? ext : rc,
-                errmsg ? errmsg : sqlite3_errmsg(box->db));
+        const char *fallback = errmsg ? errmsg : sqlite3_errmsg(box->db);
+        set_err(primary, ext != 0 ? ext : rc, fallback ? fallback : sqlite3_errstr(rc));
         if (errmsg) sqlite3_free(errmsg);
+    } else {
+        sqlite3_int64 after_total = sqlite3_total_changes64(box->db);
+        g_last_exec_changes = (int64_t)(after_total - before_total);
     }
     return rc;
 }
@@ -239,6 +265,7 @@ int32_t gs_sqlite_backup_to(void *raw, const char *dst_path)
         if (dst_db) sqlite3_close_v2(dst_db);
         return rc;
     }
+    sqlite3_busy_timeout(dst_db, 5000);
     sqlite3_backup *bk = sqlite3_backup_init(dst_db, "main", box->db, "main");
     if (bk == NULL) {
         set_db_err(dst_db, SQLITE_ERROR);
@@ -263,36 +290,74 @@ int32_t gs_sqlite_backup_to(void *raw, const char *dst_path)
     return SQLITE_OK;
 }
 
-void *gs_sqlite_prepare(void *raw_db, const char *sql, int32_t sql_len)
+static const char *skip_ws_and_comments(const char *p, const char *end)
+{
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v') {
+            p++;
+        } else if (c == '-' && (p + 1) < end && p[1] == '-') {
+            p += 2;
+            while (p < end && *p != '\n') p++;
+        } else if (c == '/' && (p + 1) < end && p[1] == '*') {
+            p += 2;
+            while ((p + 1) < end && !(p[0] == '*' && p[1] == '/')) p++;
+            p = ((p + 1) < end) ? (p + 2) : end;
+        } else {
+            break;
+        }
+    }
+    return p;
+}
+
+/* Never calls gc_* inside THR_BLOCKED. Rejects trailing statements after `;`. */
+void *gs_sqlite_prepare_raw(void *raw_db, const char *sql, int32_t sql_len)
 {
     set_err(0, 0, NULL);
     gs_sqlite_db_t *db_box = (gs_sqlite_db_t *)raw_db;
     if (db_box == NULL || db_box->closed || db_box->db == NULL || sql == NULL) {
         set_err(SQLITE_MISUSE, SQLITE_MISUSE, "invalid SQLite database or SQL");
-        return gc_foreign_ptr_new(NULL, NULL, 0);
+        return NULL;
     }
 
     sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(db_box->db, sql, sql_len, &stmt, NULL);
+    const char *tail = NULL;
+    int rc = sqlite3_prepare_v2(db_box->db, sql, sql_len, &stmt, &tail);
     if (rc != SQLITE_OK) {
         set_db_err(db_box->db, rc);
         if (stmt != NULL) sqlite3_finalize(stmt);
-        return gc_foreign_ptr_new(NULL, NULL, 0);
+        return NULL;
     }
     if (stmt == NULL) {
         set_err(SQLITE_ERROR, SQLITE_ERROR, "empty SQL statement in prepare");
-        return gc_foreign_ptr_new(NULL, NULL, 0);
+        return NULL;
+    }
+    if (tail != NULL && sql_len >= 0) {
+        const char *end = sql + sql_len;
+        const char *rem = skip_ws_and_comments(tail, end);
+        if (rem < end) {
+            sqlite3_finalize(stmt);
+            set_err(SQLITE_MISUSE, SQLITE_MISUSE, "multi-statement SQL is not allowed in prepare; use execSimple");
+            return NULL;
+        }
     }
 
     gs_sqlite_stmt_t *box = (gs_sqlite_stmt_t *)calloc(1, sizeof(gs_sqlite_stmt_t));
     if (box == NULL) {
         sqlite3_finalize(stmt);
         set_err(SQLITE_NOMEM, SQLITE_NOMEM, "out of memory allocating statement handle");
-        return gc_foreign_ptr_new(NULL, NULL, 0);
+        return NULL;
     }
     box->stmt = stmt;
     box->closed = 0;
-    return gc_foreign_ptr_new(box, gs_sqlite_stmt_finalize, 512);
+    return box;
+}
+
+/* Must be called via `extern noalloc` in THR_RUNNING state. */
+void *gs_sqlite_adopt_stmt(void *raw)
+{
+    if (raw == NULL) return gc_foreign_ptr_new(NULL, NULL, 0);
+    return gc_foreign_ptr_new(raw, gs_sqlite_stmt_finalize, 512);
 }
 
 int32_t gs_sqlite_stmt_is_open(void *raw)
@@ -316,6 +381,7 @@ int32_t gs_sqlite_stmt_close(void *raw)
 
 int32_t gs_sqlite_stmt_reset(void *raw)
 {
+    set_err(0, 0, NULL);
     gs_sqlite_stmt_t *box = (gs_sqlite_stmt_t *)raw;
     if (box == NULL || box->closed || box->stmt == NULL) {
         set_err(SQLITE_MISUSE, SQLITE_MISUSE, "SQLite statement is closed");
@@ -328,12 +394,15 @@ int32_t gs_sqlite_stmt_reset(void *raw)
 
 int32_t gs_sqlite_stmt_clear_bindings(void *raw)
 {
+    set_err(0, 0, NULL);
     gs_sqlite_stmt_t *box = (gs_sqlite_stmt_t *)raw;
     if (box == NULL || box->closed || box->stmt == NULL) {
         set_err(SQLITE_MISUSE, SQLITE_MISUSE, "SQLite statement is closed");
         return SQLITE_MISUSE;
     }
-    return sqlite3_clear_bindings(box->stmt);
+    int rc = sqlite3_clear_bindings(box->stmt);
+    if (rc != SQLITE_OK) set_db_err(sqlite3_db_handle(box->stmt), rc);
+    return rc;
 }
 
 int32_t gs_sqlite_bind_param_count(void *raw)

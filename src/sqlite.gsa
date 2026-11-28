@@ -20,16 +20,18 @@ use sql.value.{
     SqlErr, sqlErr, SqlParam
 }
 use sql.row.{SqlRow, SqlRows, MkSqlRow, buildColIndex, makeSqlRows, RowDecoder, decodeRow}
-use sql.conn.{SqlConn, SqlDialect, DialectSqlite, bindNamedSql, dbExec, dbQuery, dbBegin, dbCommit, dbRollback}
+use sql.conn.{SqlConn, SqlDialect, DialectSqlite, quoteIdent, bindNamedSql, dbExec, dbQuery, dbBegin, dbCommit, dbRollback}
 
 // ---- C FFI declarations (`native/gs_sqlite.c`) ----
 
 extern noalloc "gs_sqlite_last_err_code" def c_last_err_code(): Int
 extern noalloc "gs_sqlite_last_err_ext" def c_last_err_ext(): Int
 extern noalloc "gs_sqlite_last_err_msg" def c_last_err_msg(): Ptr
+extern noalloc "gs_sqlite_last_exec_changes" def c_last_exec_changes(): Int64
 extern noalloc "gs_sqlite_libversion" def c_libversion(): Ptr
 
-extern "gs_sqlite_open" def c_open(path: String, mode: Int): ForeignPtr
+extern "gs_sqlite_open_raw" def c_open_raw(path: String, mode: Int): Ptr
+extern noalloc "gs_sqlite_adopt_db" def c_adopt_db(raw: Ptr): ForeignPtr
 extern noalloc "gs_sqlite_db_is_open" def c_db_is_open(db: ScopedPtr): Int
 extern "gs_sqlite_close" def c_close(db: ScopedPtr): Int
 extern noalloc "gs_sqlite_busy_timeout" def c_busy_timeout(db: ScopedPtr, ms: Int): Int
@@ -40,7 +42,8 @@ extern "gs_sqlite_exec_simple" def c_exec_simple(db: ScopedPtr, sqlStr: String):
 extern "gs_sqlite_wal_checkpoint" def c_wal_checkpoint(db: ScopedPtr): Int
 extern "gs_sqlite_backup_to" def c_backup_to(db: ScopedPtr, dstPath: String): Int
 
-extern "gs_sqlite_prepare" def c_prepare(db: ScopedPtr, sqlStr: String, sqlLen: Int): ForeignPtr
+extern "gs_sqlite_prepare_raw" def c_prepare_raw(db: ScopedPtr, sqlStr: String, sqlLen: Int): Ptr
+extern noalloc "gs_sqlite_adopt_stmt" def c_adopt_stmt(raw: Ptr): ForeignPtr
 extern noalloc "gs_sqlite_stmt_is_open" def c_stmt_is_open(st: ScopedPtr): Int
 extern "gs_sqlite_stmt_close" def c_stmt_close(st: ScopedPtr): Int
 extern noalloc "gs_sqlite_stmt_reset" def c_stmt_reset(st: ScopedPtr): Int
@@ -118,7 +121,7 @@ def mapSqliteErrKind(code: Int): SqlErrKind =
     else if (code == 19) ErrConstraint
     else if (code == 14 || code == 26 || code == 23) ErrConnect
     else if (code == 20) ErrTypeMismatch
-    else if (code == 21) ErrState
+    else if (code == 8 || code == 21 || code == 25) ErrState
     else if (code == 1) ErrSyntax
     else ErrInternal
 
@@ -169,7 +172,7 @@ def applyOpenPragmas(db: Db, path: String, cfg: OpenConfig): Result Void SqlErr 
             else match cfg.journal {
                 JournalWal -> execSimple(db, "PRAGMA journal_mode = WAL"),
                 JournalDelete -> execSimple(db, "PRAGMA journal_mode = DELETE"),
-                JournalMemory -> Ok(()),
+                JournalMemory -> execSimple(db, "PRAGMA journal_mode = MEMORY"),
             },
     }
 }
@@ -181,7 +184,7 @@ pub def openDbWith(path: String, cfg: OpenConfig): Result Db SqlErr = {
         ReadWrite -> 1,
         ReadOnly -> 2,
     };
-    let fp = c_open(path, modeInt);
+    let fp = c_adopt_db(c_open_raw(path, modeInt));
     let isOpen = withForeignPtr(fp, (p) -> c_db_is_open(p) != 0);
     if (!isOpen) {
         Err(lastSqliteErr("failed to open SQLite database: " + path))
@@ -291,10 +294,11 @@ pub def backupTo(db: Db, dstPath: String): Result Void SqlErr = match db {
 
 // ---- Prepared Statements ----
 
-/// Prepare a single SQL statement.
+/// Prepare a single SQL statement (rejects multi-statement SQL with `;`).
 pub def prepare(db: Db, sqlStr: String): Result Stmt SqlErr = match db {
     MkDb(fp) -> {
-        let stFp = withForeignPtr(fp, (p) -> c_prepare(p, sqlStr, strLen(sqlStr)));
+        let rawSt = withForeignPtr(fp, (p) -> c_prepare_raw(p, sqlStr, strLen(sqlStr)));
+        let stFp = c_adopt_stmt(rawSt);
         let ok = withForeignPtr(stFp, (sp) -> c_stmt_is_open(sp) != 0);
         if (!ok) Err(lastSqliteErr("SQLite prepare failed"))
         else Ok(MkStmt(stFp))
@@ -384,8 +388,12 @@ pub def stmtBindAll(stmt: Stmt, params: List SqlVal): Result Void SqlErr = match
 }
 
 /// Bind named parameters (`":sym" := "BTC"` or `"sym" := "BTC"`) directly via `sqlite3_bind_parameter_index`.
+/// Clears prior bindings first and rejects statements with missing parameters.
 pub def stmtBindNamed(stmt: Stmt, named: List SqlParam): Result Void SqlErr = match stmt {
     MkStmt(fp) -> {
+        stmtClearBindings(stmt)?;
+        let expected = withForeignPtr(fp, (sp) -> c_bind_param_count(sp));
+        let boundMask = arrayNew(expected, false);
         let cur = cellNew(named);
         let errCell: Cell (Option SqlErr) = cellNew(None);
         while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
@@ -398,12 +406,12 @@ pub def stmtBindNamed(stmt: Stmt, named: List SqlParam): Result Void SqlErr = ma
                             ":" + rawName
                         };
                     let idx = withForeignPtr(fp, (sp) -> c_bind_param_index(sp, key));
-                    if (idx <= 0) {
+                    if (idx <= 0 || idx > expected) {
                         cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, "unknown SQLite named parameter '" + key + "'")))
                     } else {
                         match stmtBindVal(stmt, idx, v) {
                             Err(e) -> cellSet(errCell, Some(e)),
-                            Ok(_) -> (),
+                            Ok(_) -> arraySet(boundMask, idx - 1, true),
                         }
                     };
                     cellSet(cur, rest)
@@ -413,7 +421,20 @@ pub def stmtBindNamed(stmt: Stmt, named: List SqlParam): Result Void SqlErr = ma
         };
         match cellGet(errCell) {
             Some(e) -> Err(e),
-            None -> Ok(()),
+            None -> {
+                let i = cellNew(0);
+                let missingIdx = cellNew(0);
+                while (cellGet(i) < expected && cellGet(missingIdx) == 0) {
+                    let k = cellGet(i);
+                    if (!arrayGet(boundMask, k)) cellSet(missingIdx, k + 1) else ();
+                    cellSet(i, k + 1)
+                };
+                if (cellGet(missingIdx) > 0) {
+                    Err(sqlErr(ErrState, 0, 0, "missing SQLite bind parameter at index " + intToStr(cellGet(missingIdx))))
+                } else {
+                    Ok(())
+                }
+            },
         }
     },
 }
@@ -560,16 +581,23 @@ pub def queryFold(
         foldStmt(st, init, stepFn)
     })
 
-/// Execute a parameterized SQLite statement and return affected rows (`changes(db)`).
+def drainStmtUntilDone(st: Stmt): Result Void SqlErr =
+    match stmtStep(st) {
+        Err(e) -> Err(e),
+        Ok(StepDone) -> Ok(()),
+        Ok(StepRow) -> drainStmtUntilDone(st),
+    }
+
+/// Execute a parameterized SQLite statement and return affected rows.
 pub def sqliteExec(db: Db, sqlStr: String, params: List SqlVal): Result Int64 SqlErr =
     match params {
         Nil -> {
             execSimple(db, sqlStr)?;
-            Ok(changes(db))
+            Ok(c_last_exec_changes())
         },
         _ -> withStmt(db, sqlStr, (st) -> {
             stmtBindAll(st, params)?;
-            let _ = stmtStep(st)?;
+            drainStmtUntilDone(st)?;
             Ok(changes(db))
         }),
     }
@@ -601,17 +629,22 @@ pub instance SqlConn Db {
     }
 }
 
-/// Nested savepoint transaction (`SAVEPOINT` / `RELEASE` / `ROLLBACK TO`).
+/// Nested savepoint transaction (`SAVEPOINT` / `RELEASE` / `ROLLBACK TO`) with safe identifier quoting and rollback on `RELEASE` failure.
 pub def withSavepoint(db: Db, name: String, body: () -> Result a SqlErr): Result a SqlErr = {
-    execSimple(db, "SAVEPOINT " + name)?;
+    let qname = quoteIdent(DialectSqlite, name);
+    execSimple(db, "SAVEPOINT " + qname)?;
     match body() {
-        Ok(v) -> {
-            execSimple(db, "RELEASE SAVEPOINT " + name)?;
-            Ok(v)
+        Ok(v) -> match execSimple(db, "RELEASE SAVEPOINT " + qname) {
+            Ok(_) -> Ok(v),
+            Err(re) -> {
+                let _ = execSimple(db, "ROLLBACK TO SAVEPOINT " + qname);
+                let _ = execSimple(db, "RELEASE SAVEPOINT " + qname);
+                Err(re)
+            },
         },
         Err(e) -> {
-            let _ = execSimple(db, "ROLLBACK TO SAVEPOINT " + name);
-            let _ = execSimple(db, "RELEASE SAVEPOINT " + name);
+            let _ = execSimple(db, "ROLLBACK TO SAVEPOINT " + qname);
+            let _ = execSimple(db, "RELEASE SAVEPOINT " + qname);
             Err(e)
         },
     }
@@ -623,42 +656,48 @@ def streamColumnToArray(
     db: Db,
     sqlStr: String,
     params: List SqlVal,
+    colIdx: Int,
     defaultVal: a,
     readCell: ScopedPtr -> a
 ): Result (MutArray a) SqlErr =
     withStmt(db, sqlStr, (st) -> {
         stmtBindAll(st, params)?;
-        let v: Vec a = vecNew();
-        let done = cellNew(false);
-        let errCell: Cell (Option SqlErr) = cellNew(None);
-        let fp = match st { MkStmt(x) -> x };
-        while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
-            match stmtStep(st) {
-                Err(e) -> cellSet(errCell, Some(e)),
-                Ok(StepDone) -> cellSet(done, true),
-                Ok(StepRow) -> vecPush(v, withForeignPtr(fp, readCell)),
+        let ncols = stmtColCount(st);
+        if (colIdx < 0 || colIdx >= ncols) {
+            Err(sqlErr(ErrNotFound, 0, 0, "column index " + intToStr(colIdx) + " out of bounds (colCount=" + intToStr(ncols) + ")"))
+        } else {
+            let v: Vec a = vecNew();
+            let done = cellNew(false);
+            let errCell: Cell (Option SqlErr) = cellNew(None);
+            let fp = match st { MkStmt(x) -> x };
+            while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+                match stmtStep(st) {
+                    Err(e) -> cellSet(errCell, Some(e)),
+                    Ok(StepDone) -> cellSet(done, true),
+                    Ok(StepRow) -> vecPush(v, withForeignPtr(fp, readCell)),
+                }
+            };
+            match cellGet(errCell) {
+                Some(e) -> Err(e),
+                None -> {
+                    let n = vecLen(v);
+                    let arr = arrayNew(n, defaultVal);
+                    let i = cellNew(0);
+                    while (cellGet(i) < n) {
+                        let k = cellGet(i);
+                        arraySet(arr, k, vecGetOr(v, k, defaultVal));
+                        cellSet(i, k + 1)
+                    };
+                    Ok(arr)
+                },
             }
-        };
-        match cellGet(errCell) {
-            Some(e) -> Err(e),
-            None -> {
-                let n = vecLen(v);
-                let arr = arrayNew(n, defaultVal);
-                let i = cellNew(0);
-                while (cellGet(i) < n) {
-                    let k = cellGet(i);
-                    arraySet(arr, k, vecGetOr(v, k, defaultVal));
-                    cellSet(i, k + 1)
-                };
-                Ok(arr)
-            },
         }
     })
 
 /// Stream column `colIdx` directly into a `MutArray Float` (`NULL` maps to `NaN`).
 pub def queryColFloatArray(db: Db, sqlStr: String, params: List SqlVal, colIdx: Int): Result (MutArray Float) SqlErr = {
     let nan = 0.0 / 0.0;
-    streamColumnToArray(db, sqlStr, params, nan, (sp) ->
+    streamColumnToArray(db, sqlStr, params, colIdx, nan, (sp) ->
         if (c_col_type(sp, colIdx) == 5) nan else c_col_f64(sp, colIdx)
     )
 }
@@ -666,14 +705,14 @@ pub def queryColFloatArray(db: Db, sqlStr: String, params: List SqlVal, colIdx: 
 /// Stream column `colIdx` directly into a `MutArray Int64` (`NULL` maps to `0`).
 pub def queryColInt64Array(db: Db, sqlStr: String, params: List SqlVal, colIdx: Int): Result (MutArray Int64) SqlErr = {
     let z = intToI64(0);
-    streamColumnToArray(db, sqlStr, params, z, (sp) ->
+    streamColumnToArray(db, sqlStr, params, colIdx, z, (sp) ->
         if (c_col_type(sp, colIdx) == 5) z else c_col_i64(sp, colIdx)
     )
 }
 
 /// Stream column `colIdx` directly into a `MutArray String` (`NULL` maps to `""`).
 pub def queryColStrArray(db: Db, sqlStr: String, params: List SqlVal, colIdx: Int): Result (MutArray String) SqlErr =
-    streamColumnToArray(db, sqlStr, params, "", (sp) ->
+    streamColumnToArray(db, sqlStr, params, colIdx, "", (sp) ->
         if (c_col_type(sp, colIdx) == 5) ""
         else {
             let nb = c_col_bytes(sp, colIdx);
@@ -689,7 +728,7 @@ pub use sql.value.{
     SqlVal, SqlNull, SqlBool, SqlInt, SqlFloat, SqlText, SqlBlob,
     sqlNull, sqlBool, sqlInt, sqlI64, sqlFloat, sqlText, sqlBlob,
     SqlErrKind, ErrConnect, ErrSyntax, ErrConstraint, ErrBusy, ErrNotFound, ErrTypeMismatch, ErrNullValue, ErrDecode, ErrState, ErrInternal,
-    SqlErr, sqlErr, formatSqlErr,
+    SqlErr, sqlErr, formatSqlErr, formatSqlErrKind,
     ToSql, toSql, FromSql, fromSql, ToRow, toRowFields,
     SqlParam, (:=), p
 }
