@@ -1,0 +1,709 @@
+/// Native SQLite3 bindings for Geisha (`sqlite` v0.1.0), implementing `sql.conn.SqlConn`.
+///
+/// Features:
+/// - GC-safe `ForeignPtr` handles with deterministic `closeDb`/`closeStmt` AND automatic finalizer cleanup
+/// - Scoped `withDb` / `withMemoryDb` / `withStmt` / `withTx` / `withSavepoint`
+/// - `SqlConn` implementation (`queryAs`, `queryOne`, `queryNamed`, `insertRow`, `upsertRow`, `sql.dsl`, `sql.migrate`)
+/// - Binary-safe `BLOB` (`SqlBytes`) and exact-length UTF-8 `TEXT` reading (`ptrSliceToString`)
+/// - Streaming `foldStmt` / `queryFold` cursors and columnar bulk extraction (`queryColFloatArray`, `queryColInt64Array`, `queryColStrArray`)
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listLen}
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.str.{intToStr}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use sql.value.{
+    SqlBytes, bytesEmpty, bytesFromPtr, bytesToPtr,
+    SqlVal, SqlNull, SqlBool, SqlInt, SqlFloat, SqlText, SqlBlob,
+    SqlErrKind, ErrConnect, ErrSyntax, ErrConstraint, ErrBusy, ErrNotFound, ErrTypeMismatch, ErrState, ErrInternal,
+    SqlErr, sqlErr, SqlParam
+}
+use sql.row.{SqlRow, SqlRows, MkSqlRow, buildColIndex, makeSqlRows, RowDecoder, decodeRow}
+use sql.conn.{SqlConn, SqlDialect, DialectSqlite, bindNamedSql, dbExec, dbQuery, dbBegin, dbCommit, dbRollback}
+
+// ---- C FFI declarations (`native/gs_sqlite.c`) ----
+
+extern noalloc "gs_sqlite_last_err_code" def c_last_err_code(): Int
+extern noalloc "gs_sqlite_last_err_ext" def c_last_err_ext(): Int
+extern noalloc "gs_sqlite_last_err_msg" def c_last_err_msg(): Ptr
+extern noalloc "gs_sqlite_libversion" def c_libversion(): Ptr
+
+extern "gs_sqlite_open" def c_open(path: String, mode: Int): ForeignPtr
+extern noalloc "gs_sqlite_db_is_open" def c_db_is_open(db: ScopedPtr): Int
+extern "gs_sqlite_close" def c_close(db: ScopedPtr): Int
+extern noalloc "gs_sqlite_busy_timeout" def c_busy_timeout(db: ScopedPtr, ms: Int): Int
+extern noalloc "gs_sqlite_last_insert_rowid" def c_last_insert_rowid(db: ScopedPtr): Int64
+extern noalloc "gs_sqlite_changes" def c_changes(db: ScopedPtr): Int64
+extern noalloc "gs_sqlite_total_changes" def c_total_changes(db: ScopedPtr): Int64
+extern "gs_sqlite_exec_simple" def c_exec_simple(db: ScopedPtr, sqlStr: String): Int
+extern "gs_sqlite_wal_checkpoint" def c_wal_checkpoint(db: ScopedPtr): Int
+extern "gs_sqlite_backup_to" def c_backup_to(db: ScopedPtr, dstPath: String): Int
+
+extern "gs_sqlite_prepare" def c_prepare(db: ScopedPtr, sqlStr: String, sqlLen: Int): ForeignPtr
+extern noalloc "gs_sqlite_stmt_is_open" def c_stmt_is_open(st: ScopedPtr): Int
+extern "gs_sqlite_stmt_close" def c_stmt_close(st: ScopedPtr): Int
+extern noalloc "gs_sqlite_stmt_reset" def c_stmt_reset(st: ScopedPtr): Int
+extern noalloc "gs_sqlite_stmt_clear_bindings" def c_stmt_clear_bindings(st: ScopedPtr): Int
+extern noalloc "gs_sqlite_bind_param_count" def c_bind_param_count(st: ScopedPtr): Int
+extern noalloc "gs_sqlite_bind_param_index" def c_bind_param_index(st: ScopedPtr, name: String): Int
+extern noalloc "gs_sqlite_bind_null" def c_bind_null(st: ScopedPtr, idx: Int): Int
+extern noalloc "gs_sqlite_bind_i64" def c_bind_i64(st: ScopedPtr, idx: Int, v: Int64): Int
+extern noalloc "gs_sqlite_bind_f64" def c_bind_f64(st: ScopedPtr, idx: Int, v: Float): Int
+extern noalloc "gs_sqlite_bind_text" def c_bind_text(st: ScopedPtr, idx: Int, s: String, len: Int): Int
+extern noalloc "gs_sqlite_bind_blob" def c_bind_blob(st: ScopedPtr, idx: Int, p: Ptr, len: Int): Int
+extern "gs_sqlite_step" def c_step(st: ScopedPtr): Int
+extern noalloc "gs_sqlite_col_count" def c_col_count(st: ScopedPtr): Int
+extern noalloc "gs_sqlite_col_name" def c_col_name(st: ScopedPtr, col: Int): Ptr
+extern noalloc "gs_sqlite_col_type" def c_col_type(st: ScopedPtr, col: Int): Int
+extern noalloc "gs_sqlite_col_i64" def c_col_i64(st: ScopedPtr, col: Int): Int64
+extern noalloc "gs_sqlite_col_f64" def c_col_f64(st: ScopedPtr, col: Int): Float
+extern noalloc "gs_sqlite_col_bytes" def c_col_bytes(st: ScopedPtr, col: Int): Int
+extern noalloc "gs_sqlite_col_text_ptr" def c_col_text_ptr(st: ScopedPtr, col: Int): Ptr
+extern noalloc "gs_sqlite_col_blob_ptr" def c_col_blob_ptr(st: ScopedPtr, col: Int): Ptr
+
+// ---- Handle & Configuration Types ----
+
+/// Opaque SQLite3 database connection backed by a GC-managed `ForeignPtr`.
+pub data Db {
+    MkDb(ForeignPtr),
+}
+
+/// Opaque SQLite3 prepared statement backed by a GC-managed `ForeignPtr`.
+pub data Stmt {
+    MkStmt(ForeignPtr),
+}
+
+/// Database open mode.
+pub data OpenMode : Eq {
+    ReadWriteCreate,
+    ReadWrite,
+    ReadOnly,
+}
+
+/// SQLite journal mode applied on writable connections.
+pub data JournalMode : Eq {
+    JournalWal,
+    JournalDelete,
+    JournalMemory,
+}
+
+/// Configuration for `openWith`.
+pub data OpenConfig {
+    MkOpenConfig {
+        mode: OpenMode,
+        journal: JournalMode,
+        busyTimeoutMs: Int,
+        foreignKeys: Bool,
+    },
+}
+
+/// Result of a single `stmtStep` call.
+pub data StepResult : Eq {
+    StepRow,
+    StepDone,
+}
+
+/// Return the linked SQLite library version string (e.g. `"3.54.0"`).
+pub def sqliteVersion(): String = {
+    let p = c_libversion();
+    if (ptrIsNull(p)) "" else ptrToString(p)
+}
+
+def copyPtrStr(p: Ptr): String =
+    if (ptrIsNull(p)) "" else ptrToString(p)
+
+def mapSqliteErrKind(code: Int): SqlErrKind =
+    if (code == 5 || code == 6) ErrBusy
+    else if (code == 19) ErrConstraint
+    else if (code == 14 || code == 26 || code == 23) ErrConnect
+    else if (code == 20) ErrTypeMismatch
+    else if (code == 21) ErrState
+    else if (code == 1) ErrSyntax
+    else ErrInternal
+
+def lastSqliteErr(fallbackMsg: String): SqlErr = {
+    let code = c_last_err_code();
+    let ext = c_last_err_ext();
+    let msgP = c_last_err_msg();
+    let msg = copyPtrStr(msgP);
+    let finalMsg = if (strLen(msg) > 0) msg else fallbackMsg;
+    sqlErr(mapSqliteErrKind(code), code, ext, finalMsg)
+}
+
+/// Recommended default configuration for file-backed databases (`ReadWriteCreate`, `JournalWal`, `5000ms` busy timeout, `foreign_keys = ON`).
+pub def defaultConfig(): OpenConfig =
+    MkOpenConfig {
+        mode: ReadWriteCreate,
+        journal: JournalWal,
+        busyTimeoutMs: 5000,
+        foreignKeys: true,
+    }
+
+/// Configuration for read-only connections.
+pub def readOnlyConfig(): OpenConfig =
+    MkOpenConfig {
+        mode: ReadOnly,
+        journal: JournalDelete,
+        busyTimeoutMs: 5000,
+        foreignKeys: true,
+    }
+
+/// Configuration for `:memory:` databases.
+pub def inMemoryConfig(): OpenConfig =
+    MkOpenConfig {
+        mode: ReadWriteCreate,
+        journal: JournalMemory,
+        busyTimeoutMs: 0,
+        foreignKeys: true,
+    }
+
+def applyOpenPragmas(db: Db, path: String, cfg: OpenConfig): Result Void SqlErr = {
+    if (cfg.foreignKeys) {
+        execSimple(db, "PRAGMA foreign_keys = ON")?
+    } else ();
+    match cfg.mode {
+        ReadOnly -> Ok(()),
+        _ ->
+            if (path == ":memory:") Ok(())
+            else match cfg.journal {
+                JournalWal -> execSimple(db, "PRAGMA journal_mode = WAL"),
+                JournalDelete -> execSimple(db, "PRAGMA journal_mode = DELETE"),
+                JournalMemory -> Ok(()),
+            },
+    }
+}
+
+/// Open a SQLite database with explicit `OpenConfig`.
+pub def openDbWith(path: String, cfg: OpenConfig): Result Db SqlErr = {
+    let modeInt = match cfg.mode {
+        ReadWriteCreate -> 0,
+        ReadWrite -> 1,
+        ReadOnly -> 2,
+    };
+    let fp = c_open(path, modeInt);
+    let isOpen = withForeignPtr(fp, (p) -> c_db_is_open(p) != 0);
+    if (!isOpen) {
+        Err(lastSqliteErr("failed to open SQLite database: " + path))
+    } else {
+        let db = MkDb(fp);
+        if (cfg.busyTimeoutMs > 0) {
+            let _ = withForeignPtr(fp, (p) -> c_busy_timeout(p, cfg.busyTimeoutMs));
+            ()
+        } else ();
+        match applyOpenPragmas(db, path, cfg) {
+            Ok(_) -> Ok(db),
+            Err(e) -> {
+                closeDb(db);
+                Err(e)
+            },
+        }
+    }
+}
+
+/// Open (or create) a file-backed SQLite database with `defaultConfig()`.
+pub def openDb(path: String): Result Db SqlErr =
+    openDbWith(path, defaultConfig())
+
+/// Open an isolated in-memory SQLite database.
+pub def openMemory(): Result Db SqlErr =
+    openDbWith(":memory:", inMemoryConfig())
+
+/// Open an existing SQLite database in read-only mode.
+pub def openReadOnly(path: String): Result Db SqlErr =
+    openDbWith(path, readOnlyConfig())
+
+/// Check whether `db` is still open.
+pub def dbIsOpen(db: Db): Bool = match db {
+    MkDb(fp) -> withForeignPtr(fp, (p) -> c_db_is_open(p) != 0),
+}
+
+/// Deterministically close `db` (idempotent; GC also closes unclosed handles safely).
+pub def closeDb(db: Db): Void = match db {
+    MkDb(fp) -> {
+        let _ = withForeignPtr(fp, (p) -> c_close(p));
+        ()
+    },
+}
+
+/// Scoped RAII helper: opens `path`, passes `Db` to `body`, and always closes `Db` before returning.
+pub def withDb(path: String, body: Db -> Result a SqlErr): Result a SqlErr = {
+    let db = openDb(path)?;
+    let res = body(db);
+    closeDb(db);
+    res
+}
+
+/// Scoped RAII helper for an in-memory database.
+pub def withMemoryDb(body: Db -> Result a SqlErr): Result a SqlErr = {
+    let db = openMemory()?;
+    let res = body(db);
+    closeDb(db);
+    res
+}
+
+/// Set SQLite busy timeout in milliseconds.
+pub def setBusyTimeout(db: Db, ms: Int): Result Void SqlErr = match db {
+    MkDb(fp) -> {
+        let rc = withForeignPtr(fp, (p) -> c_busy_timeout(p, ms));
+        if (rc == 0) Ok(()) else Err(lastSqliteErr("sqlite3_busy_timeout failed"))
+    },
+}
+
+/// Execute raw SQL script (supports semicolon-separated DDL statements without bind parameters).
+pub def execSimple(db: Db, sqlStr: String): Result Void SqlErr = match db {
+    MkDb(fp) -> {
+        let rc = withForeignPtr(fp, (p) -> c_exec_simple(p, sqlStr));
+        if (rc == 0) Ok(()) else Err(lastSqliteErr("SQLite exec failed"))
+    },
+}
+
+/// Last inserted rowid on `db`.
+pub def lastInsertRowId(db: Db): Int64 = match db {
+    MkDb(fp) -> withForeignPtr(fp, (p) -> c_last_insert_rowid(p)),
+}
+
+/// Rows modified by the most recent INSERT/UPDATE/DELETE on `db`.
+pub def changes(db: Db): Int64 = match db {
+    MkDb(fp) -> withForeignPtr(fp, (p) -> c_changes(p)),
+}
+
+/// Total rows modified since `db` was opened.
+pub def totalChanges(db: Db): Int64 = match db {
+    MkDb(fp) -> withForeignPtr(fp, (p) -> c_total_changes(p)),
+}
+
+/// Run a truncating WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`).
+pub def walCheckpoint(db: Db): Result Void SqlErr = match db {
+    MkDb(fp) -> {
+        let rc = withForeignPtr(fp, (p) -> c_wal_checkpoint(p));
+        if (rc == 0) Ok(()) else Err(lastSqliteErr("WAL checkpoint failed"))
+    },
+}
+
+/// Atomically copy `db` to `dstPath` using SQLite's online backup API.
+pub def backupTo(db: Db, dstPath: String): Result Void SqlErr = match db {
+    MkDb(fp) -> {
+        let rc = withForeignPtr(fp, (p) -> c_backup_to(p, dstPath));
+        if (rc == 0) Ok(()) else Err(lastSqliteErr("SQLite online backup failed"))
+    },
+}
+
+// ---- Prepared Statements ----
+
+/// Prepare a single SQL statement.
+pub def prepare(db: Db, sqlStr: String): Result Stmt SqlErr = match db {
+    MkDb(fp) -> {
+        let stFp = withForeignPtr(fp, (p) -> c_prepare(p, sqlStr, strLen(sqlStr)));
+        let ok = withForeignPtr(stFp, (sp) -> c_stmt_is_open(sp) != 0);
+        if (!ok) Err(lastSqliteErr("SQLite prepare failed"))
+        else Ok(MkStmt(stFp))
+    },
+}
+
+/// Close a prepared statement immediately (idempotent; GC also finalizes safely).
+pub def closeStmt(stmt: Stmt): Void = match stmt {
+    MkStmt(fp) -> {
+        let _ = withForeignPtr(fp, (sp) -> c_stmt_close(sp));
+        ()
+    },
+}
+
+/// Scoped RAII helper: prepares `sqlStr`, runs `body`, and always finalizes `Stmt`.
+pub def withStmt(db: Db, sqlStr: String, body: Stmt -> Result a SqlErr): Result a SqlErr = {
+    let st = prepare(db, sqlStr)?;
+    let res = body(st);
+    closeStmt(st);
+    res
+}
+
+/// Reset a prepared statement so it can be re-executed (keeps existing bindings unless `stmtClearBindings` is called).
+pub def stmtReset(stmt: Stmt): Result Void SqlErr = match stmt {
+    MkStmt(fp) -> {
+        let rc = withForeignPtr(fp, (sp) -> c_stmt_reset(sp));
+        if (rc == 0) Ok(()) else Err(lastSqliteErr("sqlite3_reset failed"))
+    },
+}
+
+/// Clear all bound parameters on a prepared statement back to `NULL`.
+pub def stmtClearBindings(stmt: Stmt): Result Void SqlErr = match stmt {
+    MkStmt(fp) -> {
+        let rc = withForeignPtr(fp, (sp) -> c_stmt_clear_bindings(sp));
+        if (rc == 0) Ok(()) else Err(lastSqliteErr("sqlite3_clear_bindings failed"))
+    },
+}
+
+/// Bind a single `SqlVal` at 1-based parameter index `idx`.
+pub def stmtBindVal(stmt: Stmt, idx: Int, v: SqlVal): Result Void SqlErr = match stmt {
+    MkStmt(fp) -> {
+        let rc = match v {
+            SqlNull -> withForeignPtr(fp, (sp) -> c_bind_null(sp, idx)),
+            SqlBool(b) -> withForeignPtr(fp, (sp) -> c_bind_i64(sp, idx, if (b) intToI64(1) else intToI64(0))),
+            SqlInt(n) -> withForeignPtr(fp, (sp) -> c_bind_i64(sp, idx, n)),
+            SqlFloat(x) -> withForeignPtr(fp, (sp) -> c_bind_f64(sp, idx, x)),
+            SqlText(s) -> withForeignPtr(fp, (sp) -> c_bind_text(sp, idx, s, strLen(s))),
+            SqlBlob(bs) -> {
+                let (buf, len) = bytesToPtr(bs);
+                withForeignPtr(fp, (sp) -> c_bind_blob(sp, idx, buf, len))
+            },
+        };
+        if (rc == 0) Ok(()) else Err(lastSqliteErr("sqlite3_bind failed at index " + intToStr(idx)))
+    },
+}
+
+/// Bind a positional `List SqlVal` starting at index 1 (fails if parameter count does not match).
+pub def stmtBindAll(stmt: Stmt, params: List SqlVal): Result Void SqlErr = match stmt {
+    MkStmt(fp) -> {
+        let expected = withForeignPtr(fp, (sp) -> c_bind_param_count(sp));
+        let given = listLen(params);
+        if (expected != given) {
+            Err(sqlErr(ErrState, 0, 0, "SQLite parameter count mismatch: expected " + intToStr(expected) + ", got " + intToStr(given)))
+        } else {
+            let cur = cellNew(params);
+            let idx = cellNew(1);
+            let errCell: Cell (Option SqlErr) = cellNew(None);
+            while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
+                match cellGet(cur) {
+                    Cons(v, rest) -> {
+                        match stmtBindVal(stmt, cellGet(idx), v) {
+                            Err(e) -> cellSet(errCell, Some(e)),
+                            Ok(_) -> (),
+                        };
+                        cellSet(idx, cellGet(idx) + 1);
+                        cellSet(cur, rest)
+                    },
+                    Nil -> (),
+                }
+            };
+            match cellGet(errCell) {
+                Some(e) -> Err(e),
+                None -> Ok(()),
+            }
+        }
+    },
+}
+
+/// Bind named parameters (`":sym" := "BTC"` or `"sym" := "BTC"`) directly via `sqlite3_bind_parameter_index`.
+pub def stmtBindNamed(stmt: Stmt, named: List SqlParam): Result Void SqlErr = match stmt {
+    MkStmt(fp) -> {
+        let cur = cellNew(named);
+        let errCell: Cell (Option SqlErr) = cellNew(None);
+        while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
+            match cellGet(cur) {
+                Cons(SqlParam(rawName, v), rest) -> {
+                    let key =
+                        if (strLen(rawName) > 0 && (strByteAt(rawName, 0) == 58 || strByteAt(rawName, 0) == 64 || strByteAt(rawName, 0) == 36)) {
+                            rawName
+                        } else {
+                            ":" + rawName
+                        };
+                    let idx = withForeignPtr(fp, (sp) -> c_bind_param_index(sp, key));
+                    if (idx <= 0) {
+                        cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, "unknown SQLite named parameter '" + key + "'")))
+                    } else {
+                        match stmtBindVal(stmt, idx, v) {
+                            Err(e) -> cellSet(errCell, Some(e)),
+                            Ok(_) -> (),
+                        }
+                    };
+                    cellSet(cur, rest)
+                },
+                Nil -> (),
+            }
+        };
+        match cellGet(errCell) {
+            Some(e) -> Err(e),
+            None -> Ok(()),
+        }
+    },
+}
+
+/// Advance the prepared statement by one row.
+pub def stmtStep(stmt: Stmt): Result StepResult SqlErr = match stmt {
+    MkStmt(fp) -> {
+        let rc = withForeignPtr(fp, (sp) -> c_step(sp));
+        if (rc == 1) Ok(StepRow)
+        else if (rc == 0) Ok(StepDone)
+        else Err(lastSqliteErr("sqlite3_step failed"))
+    },
+}
+
+/// Number of result columns on `stmt`.
+pub def stmtColCount(stmt: Stmt): Int = match stmt {
+    MkStmt(fp) -> withForeignPtr(fp, (sp) -> c_col_count(sp)),
+}
+
+/// Result column name at 0-based `col`.
+pub def stmtColName(stmt: Stmt, col: Int): String = match stmt {
+    MkStmt(fp) -> withForeignPtr(fp, (sp) -> copyPtrStr(c_col_name(sp, col))),
+}
+
+/// Read column `col` of the current row as a `SqlVal` (exact byte length for TEXT and BLOB).
+pub def stmtColVal(stmt: Stmt, col: Int): SqlVal = match stmt {
+    MkStmt(fp) -> withForeignPtr(fp, (sp) -> {
+        let ty = c_col_type(sp, col);
+        if (ty == 5) SqlNull
+        else if (ty == 1) SqlInt(c_col_i64(sp, col))
+        else if (ty == 2) SqlFloat(c_col_f64(sp, col))
+        else if (ty == 3) {
+            let nb = c_col_bytes(sp, col);
+            let tp = c_col_text_ptr(sp, col);
+            if (nb <= 0 || ptrIsNull(tp)) SqlText("")
+            else SqlText(ptrSliceToString(tp, nb))
+        } else {
+            let nb = c_col_bytes(sp, col);
+            let bp = c_col_blob_ptr(sp, col);
+            if (nb <= 0 || ptrIsNull(bp)) SqlBlob(bytesEmpty())
+            else SqlBlob(bytesFromPtr(bp, nb))
+        }
+    }),
+}
+
+/// Read the current row into an `ImmArray SqlVal`.
+def readCurrentRowVals(stmt: Stmt, ncols: Int): ImmArray SqlVal = {
+    let arr = arrayNew(ncols, SqlNull);
+    let c = cellNew(0);
+    while (cellGet(c) < ncols) {
+        let idx = cellGet(c);
+        arraySet(arr, idx, stmtColVal(stmt, idx));
+        cellSet(c, idx + 1)
+    };
+    arrayFreeze(arr)
+}
+
+/// Materialize all remaining rows of an already-bound `Stmt` into `SqlRows`.
+pub def stmtQueryRows(stmt: Stmt): Result SqlRows SqlErr = {
+    let ncols = stmtColCount(stmt);
+    let namesArr = arrayNew(ncols, "");
+    let c = cellNew(0);
+    while (cellGet(c) < ncols) {
+        let idx = cellGet(c);
+        arraySet(namesArr, idx, stmtColName(stmt, idx));
+        cellSet(c, idx + 1)
+    };
+    let colNames = arrayFreeze(namesArr);
+    let rowsVec: Vec (ImmArray SqlVal) = vecNew();
+    let done = cellNew(false);
+    let errCell: Cell (Option SqlErr) = cellNew(None);
+    while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+        match stmtStep(stmt) {
+            Err(e) -> cellSet(errCell, Some(e)),
+            Ok(StepDone) -> cellSet(done, true),
+            Ok(StepRow) -> vecPush(rowsVec, readCurrentRowVals(stmt, ncols)),
+        }
+    };
+    match cellGet(errCell) {
+        Some(e) -> Err(e),
+        None -> {
+            let n = vecLen(rowsVec);
+            let emptyR = arrayFreeze(arrayNew(0, SqlNull));
+            let out = arrayNew(n, emptyR);
+            let i = cellNew(0);
+            while (cellGet(i) < n) {
+                let idx = cellGet(i);
+                arraySet(out, idx, vecGetOr(rowsVec, idx, emptyR));
+                cellSet(i, idx + 1)
+            };
+            Ok(makeSqlRows(colNames, arrayFreeze(out)))
+        },
+    }
+}
+
+/// Streaming fold over an already-bound `Stmt` with zero full-result materialization.
+pub def foldStmt(stmt: Stmt, init: a, stepFn: (a, SqlRow) -> Result a SqlErr): Result a SqlErr = {
+    let ncols = stmtColCount(stmt);
+    let namesArr = arrayNew(ncols, "");
+    let c = cellNew(0);
+    while (cellGet(c) < ncols) {
+        let idx = cellGet(c);
+        arraySet(namesArr, idx, stmtColName(stmt, idx));
+        cellSet(c, idx + 1)
+    };
+    let colNames = arrayFreeze(namesArr);
+    let colIndex = buildColIndex(colNames);
+    let acc = cellNew(init);
+    let done = cellNew(false);
+    let errCell: Cell (Option SqlErr) = cellNew(None);
+    while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+        match stmtStep(stmt) {
+            Err(e) -> cellSet(errCell, Some(e)),
+            Ok(StepDone) -> cellSet(done, true),
+            Ok(StepRow) -> {
+                let row = MkSqlRow {
+                    colNames: colNames,
+                    colIndex: colIndex,
+                    values: readCurrentRowVals(stmt, ncols),
+                };
+                match stepFn(cellGet(acc), row) {
+                    Ok(nextAcc) -> cellSet(acc, nextAcc),
+                    Err(e2) -> cellSet(errCell, Some(e2)),
+                }
+            },
+        }
+    };
+    match cellGet(errCell) {
+        Some(e) -> Err(e),
+        None -> Ok(cellGet(acc)),
+    }
+}
+
+/// One-shot streaming query fold over `sqlStr` and positional `params`.
+pub def queryFold(
+    db: Db,
+    sqlStr: String,
+    params: List SqlVal,
+    init: a,
+    stepFn: (a, SqlRow) -> Result a SqlErr
+): Result a SqlErr =
+    withStmt(db, sqlStr, (st) -> {
+        stmtBindAll(st, params)?;
+        foldStmt(st, init, stepFn)
+    })
+
+/// Execute a parameterized SQLite statement and return affected rows (`changes(db)`).
+pub def sqliteExec(db: Db, sqlStr: String, params: List SqlVal): Result Int64 SqlErr =
+    match params {
+        Nil -> {
+            execSimple(db, sqlStr)?;
+            Ok(changes(db))
+        },
+        _ -> withStmt(db, sqlStr, (st) -> {
+            stmtBindAll(st, params)?;
+            let _ = stmtStep(st)?;
+            Ok(changes(db))
+        }),
+    }
+
+/// Execute a parameterized SQLite query and materialize `SqlRows`.
+pub def sqliteQuery(db: Db, sqlStr: String, params: List SqlVal): Result SqlRows SqlErr =
+    withStmt(db, sqlStr, (st) -> {
+        stmtBindAll(st, params)?;
+        stmtQueryRows(st)
+    })
+
+// ---- `sql.conn.SqlConn` Instance for `Db` ----
+
+pub instance SqlConn Db {
+    def dbDialect(_: Db) = DialectSqlite
+    def dbExec(db: Db, sqlStr, params) = sqliteExec(db, sqlStr, params)
+    def dbQuery(db: Db, sqlStr, params) = sqliteQuery(db, sqlStr, params)
+    def dbBegin(db: Db) = {
+        execSimple(db, "BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+    def dbCommit(db: Db) = {
+        execSimple(db, "COMMIT")?;
+        Ok(())
+    }
+    def dbRollback(db: Db) = {
+        execSimple(db, "ROLLBACK")?;
+        Ok(())
+    }
+}
+
+/// Nested savepoint transaction (`SAVEPOINT` / `RELEASE` / `ROLLBACK TO`).
+pub def withSavepoint(db: Db, name: String, body: () -> Result a SqlErr): Result a SqlErr = {
+    execSimple(db, "SAVEPOINT " + name)?;
+    match body() {
+        Ok(v) -> {
+            execSimple(db, "RELEASE SAVEPOINT " + name)?;
+            Ok(v)
+        },
+        Err(e) -> {
+            let _ = execSimple(db, "ROLLBACK TO SAVEPOINT " + name);
+            let _ = execSimple(db, "RELEASE SAVEPOINT " + name);
+            Err(e)
+        },
+    }
+}
+
+// ---- Columnar Bulk Extraction (for `tabular.gsa` / `arbitero.gsa`) ----
+
+def streamColumnToArray(
+    db: Db,
+    sqlStr: String,
+    params: List SqlVal,
+    defaultVal: a,
+    readCell: ScopedPtr -> a
+): Result (MutArray a) SqlErr =
+    withStmt(db, sqlStr, (st) -> {
+        stmtBindAll(st, params)?;
+        let v: Vec a = vecNew();
+        let done = cellNew(false);
+        let errCell: Cell (Option SqlErr) = cellNew(None);
+        let fp = match st { MkStmt(x) -> x };
+        while (!cellGet(done) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
+            match stmtStep(st) {
+                Err(e) -> cellSet(errCell, Some(e)),
+                Ok(StepDone) -> cellSet(done, true),
+                Ok(StepRow) -> vecPush(v, withForeignPtr(fp, readCell)),
+            }
+        };
+        match cellGet(errCell) {
+            Some(e) -> Err(e),
+            None -> {
+                let n = vecLen(v);
+                let arr = arrayNew(n, defaultVal);
+                let i = cellNew(0);
+                while (cellGet(i) < n) {
+                    let k = cellGet(i);
+                    arraySet(arr, k, vecGetOr(v, k, defaultVal));
+                    cellSet(i, k + 1)
+                };
+                Ok(arr)
+            },
+        }
+    })
+
+/// Stream column `colIdx` directly into a `MutArray Float` (`NULL` maps to `NaN`).
+pub def queryColFloatArray(db: Db, sqlStr: String, params: List SqlVal, colIdx: Int): Result (MutArray Float) SqlErr = {
+    let nan = 0.0 / 0.0;
+    streamColumnToArray(db, sqlStr, params, nan, (sp) ->
+        if (c_col_type(sp, colIdx) == 5) nan else c_col_f64(sp, colIdx)
+    )
+}
+
+/// Stream column `colIdx` directly into a `MutArray Int64` (`NULL` maps to `0`).
+pub def queryColInt64Array(db: Db, sqlStr: String, params: List SqlVal, colIdx: Int): Result (MutArray Int64) SqlErr = {
+    let z = intToI64(0);
+    streamColumnToArray(db, sqlStr, params, z, (sp) ->
+        if (c_col_type(sp, colIdx) == 5) z else c_col_i64(sp, colIdx)
+    )
+}
+
+/// Stream column `colIdx` directly into a `MutArray String` (`NULL` maps to `""`).
+pub def queryColStrArray(db: Db, sqlStr: String, params: List SqlVal, colIdx: Int): Result (MutArray String) SqlErr =
+    streamColumnToArray(db, sqlStr, params, "", (sp) ->
+        if (c_col_type(sp, colIdx) == 5) ""
+        else {
+            let nb = c_col_bytes(sp, colIdx);
+            let tp = c_col_text_ptr(sp, colIdx);
+            if (nb <= 0 || ptrIsNull(tp)) "" else ptrSliceToString(tp, nb)
+        }
+    )
+
+// ---- Re-exported `sql` essentials for single-import convenience ----
+
+pub use sql.value.{
+    SqlBytes, bytesEmpty, bytesFromList, bytesToList, bytesFromStr, bytesToStr, bytesLen, bytesEq,
+    SqlVal, SqlNull, SqlBool, SqlInt, SqlFloat, SqlText, SqlBlob,
+    sqlNull, sqlBool, sqlInt, sqlI64, sqlFloat, sqlText, sqlBlob,
+    SqlErrKind, ErrConnect, ErrSyntax, ErrConstraint, ErrBusy, ErrNotFound, ErrTypeMismatch, ErrNullValue, ErrDecode, ErrState, ErrInternal,
+    SqlErr, sqlErr, formatSqlErr,
+    ToSql, toSql, FromSql, fromSql, ToRow, toRowFields,
+    SqlParam, (:=), p
+}
+pub use sql.row.{
+    SqlRow, SqlRows, rowsCount, colsCount, colNameAt, rowAt, rowsToList,
+    rowGetVal, rowGetValAt, rowGet, rowGetAt,
+    ValDecoder, RowDecoder, decodeRow, decodeRows, (|>),
+    succeed, fail, map, apply, andThen, (<$>), (<*>), (>>=), (<|>),
+    field, fieldOpt, fieldOr, fieldAt, fieldAtOpt,
+    col, colOpt, colOr, colAt, colAtOpt, hardcoded,
+    sqlVal, bool, int, i64, float, text, blob, nullable
+}
+pub use sql.conn.{
+    SqlConn, execSql, queryRows, queryAs, queryOne, queryOneOpt,
+    execNamed, queryNamed, queryNamedOneOpt, withTx, insertRow, upsertRow
+}
+pub use sql.migrate.{Migration, migration, migrate, schemaVersion}

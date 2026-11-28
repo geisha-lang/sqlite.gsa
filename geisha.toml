@@ -1,0 +1,22 @@
+name = "sqlite"
+version = "0.1.0"
+src_dir = "src"
+tests = ["tests/spec.gsa"]
+
+[deps]
+sql = { path = "../sql.gsa", version = "0.1.0" }
+
+[target.native]
+c_sources = ["native/gs_sqlite.c"]
+
+[[target.native.when]]
+os = "macos"
+link_flags = ["-lsqlite3"]
+
+[[target.native.when]]
+os = "linux"
+pkg_config = "sqlite3"
+
+[target.ios]
+c_sources = ["native/gs_sqlite.c"]
+link_flags = ["-lsqlite3"]

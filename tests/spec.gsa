@@ -1,0 +1,290 @@
+// Comprehensive test suite for `sqlite.gsa` (`tests/spec.gsa`).
+// Exercises SQLite3 C FFI, `ForeignPtr` GC safety, WAL/file persistence, online backup,
+// `SqlConn` polymorphism, `withTx` / `withSavepoint`, `RowDecoder`, `Generic ToRow`,
+// `sql.dsl` parameterized queries & upserts, `sql.migrate`, binary-safe BLOBs,
+// streaming `queryFold`, and columnar bulk extraction.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, i64ToStr}
+use sys.fs.{fileExists, removeFile}
+use sys.io.eprintLn
+use sys.proc.exit
+
+use sqlite.{
+    Db, Stmt, StepRow, StepDone,
+    sqliteVersion, openDb, openMemory, openReadOnly, dbIsOpen, closeDb,
+    withDb, withMemoryDb, execSimple,
+    lastInsertRowId, changes, totalChanges, walCheckpoint, backupTo,
+    prepare, closeStmt, withStmt, stmtReset, stmtBindAll, stmtBindNamed, stmtStep,
+    queryFold, withSavepoint,
+    queryColFloatArray, queryColInt64Array, queryColStrArray,
+    SqlBytes, bytesEmpty, bytesFromList, bytesLen, bytesEq,
+    SqlVal, SqlNull, SqlInt, SqlFloat, SqlText, SqlBlob,
+    SqlErr, ErrConstraint, ErrInternal, ErrState, sqlErr, formatSqlErr,
+    ToRow, toRowFields, (:=), p,
+    SqlRow, rowGet,
+    RowDecoder, (|>), succeed, col, colOpt, i64, float, text, blob,
+    SqlConn, execSql, queryAs, queryOne, queryOneOpt,
+    execNamed, queryNamed, withTx, insertRow, upsertRow,
+    migration, migrate, schemaVersion
+}
+use sql.dsl.{
+    fromTable, select, where_, orderByAsc, orderByDesc, limit,
+    col as dcol, paramStr, paramFloat, paramInt, eq as dslEq, gt, and_, asCol, sum, countAll, groupBy,
+    runSelect, runSelectOne, runInsert, runUpdate, runDelete,
+    updateTable, setCol, whereUpdate, deleteFrom, whereDelete
+}
+
+data Order : ToRow {
+    id: Int64,
+    sym: String,
+    qty: Float,
+    price: Option Float,
+    payload: SqlBytes,
+}
+
+instance Eq Order {
+    def eq(a, b) = {
+        let pxEq = match (a.price, b.price) {
+            (None, None) -> true,
+            (Some(x), Some(y)) -> x == y,
+            _ -> false,
+        };
+        a.id == b.id && a.sym == b.sym && a.qty == b.qty && pxEq && bytesEq(a.payload, b.payload)
+    }
+}
+
+def orderDecoder(): RowDecoder Order =
+    succeed((id) -> (sym) -> (qty) -> (price) -> (payload) -> Order {
+        id: id,
+        sym: sym,
+        qty: qty,
+        price: price,
+        payload: payload,
+    })
+    |> col("id", i64)
+    |> col("sym", text)
+    |> col("qty", float)
+    |> colOpt("price", float)
+    |> col("payload", blob)
+
+def checkSql(cond: Bool, msg: String): Result Void SqlErr =
+    if (cond) Ok(()) else Err(sqlErr(ErrInternal, 0, 0, msg))
+
+def approxEq(a: Float, b: Float, eps: Float): Bool = {
+    let d = a - b;
+    (if (d < 0.0) 0.0 - d else d) <= eps
+}
+
+def mapSqlRes(r: Result a SqlErr): Result a String = match r {
+    Ok(v) -> Ok(v),
+    Err(e) -> Err(formatSqlErr(e)),
+}
+
+def setupOrdersSchema(db: Db): Result Void SqlErr = {
+    let m1 = migration(1, "create_orders", [
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, sym TEXT NOT NULL, qty REAL NOT NULL, price REAL, payload BLOB NOT NULL)"
+    ]);
+    let m2 = migration(2, "add_idx", [
+        "CREATE INDEX idx_orders_sym ON orders(sym)"
+    ]);
+    let applied1 = migrate(db, [m1, m2])?;
+    checkSql(applied1 == 2, "expected 2 migrations")?;
+    let applied2 = migrate(db, [m1, m2])?;
+    checkSql(applied2 == 0, "expected 0 migrations on rerun")?;
+    let curVer = schemaVersion(db)?;
+    checkSql(curVer == intToI64(2), "expected schemaVersion == 2")
+}
+
+def seedOrders(db: Db): Result Void SqlErr = {
+    let bin1 = bytesFromList([0, 255, 1, 0, 42, 128]);
+    let o1 = Order { id: intToI64(1), sym: "BTC", qty: 2.0, price: Some(95000.5), payload: bin1 };
+    let o2 = Order { id: intToI64(2), sym: "ETH", qty: 10.0, price: None, payload: bytesEmpty() };
+    let o3 = Order { id: intToI64(3), sym: "BTC", qty: 1.5, price: Some(96000.0), payload: bytesFromList([7, 8, 9]) };
+    withTx(db, () -> {
+        let _ = insertRow(db, "orders", o1)?;
+        let _ = insertRow(db, "orders", o2)?;
+        let _ = insertRow(db, "orders", o3)?;
+        Ok(())
+    })
+}
+
+def testMigrationsCrudAndBlob(): Result Void SqlErr =
+    withMemoryDb((db) -> {
+        setupOrdersSchema(db)?;
+        seedOrders(db)?;
+        let bin1 = bytesFromList([0, 255, 1, 0, 42, 128]);
+        let expected1 = Order { id: intToI64(1), sym: "BTC", qty: 2.0, price: Some(95000.5), payload: bin1 };
+        let o2Updated = Order { id: intToI64(2), sym: "ETH", qty: 12.5, price: Some(3200.0), payload: bytesEmpty() };
+        let _ = upsertRow(db, "orders", ["id"], o2Updated)?;
+
+        let btcOrders = queryNamed(
+            db,
+            "SELECT id, sym, qty, price, payload FROM orders WHERE sym = :sym AND qty >= :min_qty ORDER BY id ASC",
+            ["sym" := "BTC", "min_qty" := 1.5],
+            orderDecoder()
+        )?;
+        checkSql(std.list.listLen(btcOrders) == 2, "expected 2 BTC orders")?;
+        match btcOrders {
+            Cons(got1, Cons(got3, Nil)) -> {
+                checkSql(got1 == expected1, "o1 BLOB/field mismatch")?;
+                checkSql(got3.sym == "BTC" && approxEq(got3.qty, 1.5, 1.0e-9), "o3 mismatch")
+            },
+            _ -> Err(sqlErr(ErrInternal, 0, 0, "unexpected list shape")),
+        }
+    })
+
+def failingSavepointBody(db: Db): Result Void SqlErr = {
+    let _ = execSql(db, "UPDATE orders SET qty = ? WHERE id = ?", [p(777.0), p(3)])?;
+    Err(sqlErr(ErrState, 0, 0, "rollback savepoint"))
+}
+
+def txRollbackBody(db: Db): Result Void SqlErr = {
+    let _ = execNamed(db, "DELETE FROM orders WHERE id = :id", ["id" := 1])?;
+    Err(sqlErr(ErrState, 0, 0, "force rollback"))
+}
+
+def txSavepointOuterBody(db: Db): Result Void SqlErr = {
+    let _ = execSql(db, "UPDATE orders SET qty = ? WHERE id = ?", [p(99.0), p(3)])?;
+    let _ = withSavepoint(db, "sp1", () -> failingSavepointBody(db));
+    Ok(())
+}
+
+def testTxAndSavepoint(): Result Void SqlErr =
+    withMemoryDb((db) -> {
+        setupOrdersSchema(db)?;
+        seedOrders(db)?;
+        let _ = withTx(db, () -> txRollbackBody(db));
+        let stillThere = queryOneOpt(db, "SELECT id, sym, qty, price, payload FROM orders WHERE id = ?", [p(1)], orderDecoder())?;
+        checkSql(match stillThere { Some(_) -> true, None -> false }, "tx rollback did not preserve row 1")?;
+
+        withTx(db, () -> txSavepointOuterBody(db))?;
+        let o3After = queryOne(db, "SELECT id, sym, qty, price, payload FROM orders WHERE id = ?", [p(3)], orderDecoder())?;
+        checkSql(approxEq(o3After.qty, 99.0, 1.0e-9), "savepoint rollback failed")
+    })
+
+def testDslFoldAndColumnar(): Result Void SqlErr =
+    withMemoryDb((db) -> {
+        setupOrdersSchema(db)?;
+        seedOrders(db)?;
+        let aggDec = succeed((sym) -> (tot) -> (cnt) -> (sym, tot, cnt))
+            |> col("sym", text)
+            |> col("total_qty", float)
+            |> col("n", i64);
+        let q = fromTable("orders")
+            |> select([dcol("sym"), asCol(sum(dcol("qty")), "total_qty"), asCol(countAll(), "n")])
+            |> where_(gt(dcol("qty"), paramFloat(1.0)))
+            |> groupBy(["sym"])
+            |> orderByDesc("total_qty");
+        let aggs = runSelect(db, q, aggDec)?;
+        match aggs {
+            Cons(("ETH", ethTot, ethCnt), Cons(("BTC", btcTot, btcCnt), Nil)) -> {
+                checkSql(approxEq(ethTot, 10.0, 1.0e-6) && ethCnt == intToI64(1), "ETH DSL agg mismatch")?;
+                checkSql(approxEq(btcTot, 3.5, 1.0e-6) && btcCnt == intToI64(2), "BTC DSL agg mismatch")?
+            },
+            _ -> Err(sqlErr(ErrInternal, 0, 0, "unexpected DSL agg rows"))?,
+        };
+
+        let foldedSum = queryFold(db, "SELECT qty FROM orders", Nil, 0.0, (acc, row) -> {
+            let v: Float = rowGet(row, "qty")?;
+            Ok(acc + v)
+        })?;
+        checkSql(approxEq(foldedSum, 13.5, 1.0e-6), "queryFold sum mismatch")?;
+
+        let _ = execSimple(db, "INSERT INTO orders (id, sym, qty, price, payload) VALUES (4, 'SOL', 5.0, NULL, X'')")?;
+        let prices = queryColFloatArray(db, "SELECT price FROM orders ORDER BY id ASC", Nil, 0)?;
+        checkSql(arrayLen(prices) == 4 && approxEq(arrayGet(prices, 0), 95000.5, 1.0e-6), "col float mismatch")?;
+        let p3 = arrayGet(prices, 3);
+        checkSql(!(p3 == p3), "expected NULL -> NaN")?;
+        let ids = queryColInt64Array(db, "SELECT id FROM orders ORDER BY id ASC", Nil, 0)?;
+        let syms = queryColStrArray(db, "SELECT sym FROM orders ORDER BY id ASC", Nil, 0)?;
+        checkSql(arrayGet(ids, 3) == intToI64(4) && arrayGet(syms, 3) == "SOL", "col i64/str mismatch")
+    })
+
+def testConstraintPreparedAndDml(): Result Void SqlErr =
+    withMemoryDb((db) -> {
+        setupOrdersSchema(db)?;
+        seedOrders(db)?;
+        let dupOrder = Order { id: intToI64(1), sym: "BTC", qty: 2.0, price: None, payload: bytesEmpty() };
+        let dupKindOk = match insertRow(db, "orders", dupOrder) {
+            Err(e) -> match e.kind { ErrConstraint -> true, _ -> false },
+            Ok(_) -> false,
+        };
+        checkSql(dupKindOk, "expected ErrConstraint on PK duplicate")?;
+
+        withStmt(db, "UPDATE orders SET qty = :q WHERE id = :id", (st) -> {
+            stmtBindNamed(st, ["q" := 8.5, "id" := 3])?;
+            let _ = stmtStep(st)?;
+            stmtReset(st)?;
+            stmtBindNamed(st, ["q" := 3.5, "id" := 2])?;
+            let _ = stmtStep(st)?;
+            Ok(())
+        })?;
+
+        let updN = runUpdate(db, updateTable("orders") |> setCol("sym", "SOL-PERP") |> whereUpdate(dslEq(dcol("id"), paramInt(3))))?;
+        checkSql(updN == intToI64(1), "expected 1 updated row")?;
+        let delN = runDelete(db, deleteFrom("orders") |> whereDelete(dslEq(dcol("id"), paramInt(3))))?;
+        checkSql(delN == intToI64(1), "expected 1 deleted row")
+    })
+
+def verifyBackup(bakPath: String): Result Void SqlErr = {
+    let ro = openReadOnly(bakPath)?;
+    let v = queryOne(ro, "SELECT v FROM kv WHERE k = ?", [p("alpha")], succeed((x) -> x) |> col("v", i64))?;
+    checkSql(v == intToI64(123), "backup value mismatch")?;
+    closeDb(ro);
+    closeDb(ro);
+    Ok(())
+}
+
+def testWalBackupAndGc(): Result Void String = {
+    let dbPath = "/tmp/geisha_sqlite_test_main.sqlite";
+    let bakPath = "/tmp/geisha_sqlite_test_backup.sqlite";
+    let _ = removeFile(dbPath);
+    let _ = removeFile(dbPath + "-wal");
+    let _ = removeFile(dbPath + "-shm");
+    let _ = removeFile(bakPath);
+
+    mapSqlRes(withDb(dbPath, (db) -> {
+        execSimple(db, "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?;
+        let _ = execSql(db, "INSERT INTO kv (k, v) VALUES (?, ?)", [p("alpha"), p(123)])?;
+        walCheckpoint(db)?;
+        backupTo(db, bakPath)
+    }))?;
+
+    if (!fileExists(bakPath)) Err("backup file missing")? else ();
+    mapSqlRes(verifyBackup(bakPath))?;
+
+    let i = cellNew(0);
+    while (cellGet(i) < 40) {
+        let tmp = mapSqlRes(openMemory())?;
+        let _ = mapSqlRes(execSimple(tmp, "CREATE TABLE t (x INT); INSERT INTO t VALUES (1);"))?;
+        cellSet(i, cellGet(i) + 1)
+    };
+
+    let _ = removeFile(dbPath);
+    let _ = removeFile(dbPath + "-wal");
+    let _ = removeFile(dbPath + "-shm");
+    let _ = removeFile(bakPath);
+    Ok(())
+}
+
+def runAll(): Result Void String = {
+    let ver = sqliteVersion();
+    if (strLen(ver) < 5) Err("sqliteVersion empty")? else ();
+    mapSqlRes(testMigrationsCrudAndBlob())?;
+    mapSqlRes(testTxAndSavepoint())?;
+    mapSqlRes(testDslFoldAndColumnar())?;
+    mapSqlRes(testConstraintPreparedAndDml())?;
+    testWalBackupAndGc()?;
+    printLn("  [PASS] sqlite.gsa (SQLite " + ver + "): ForeignPtr RAII, WAL, backup, BLOB, RowDecoder, Generic ToRow, DSL, migrate, columnar");
+    Ok(())
+}
+
+def main(): Void = {
+    printLn("Running sqlite.gsa test suite...");
+    match runAll() {
+        Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
+        Ok(_) -> printLn("sqlite.gsa: all tests passed!"),
+    }
+}
