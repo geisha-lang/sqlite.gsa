@@ -229,22 +229,19 @@ verified def findFirstMissingParamIdx(boundMask: MutArray Bool, expected: Int): 
     requires 0 <= expected && expected <= arrayLen(boundMask)
     ensures r -> 0 <= r && r <= expected
         && (r == 0 ==> forall (j: Int) -> (0 <= j && j < expected) ==> arrayGet(boundMask, j))
-        && (r > 0 ==> !arrayGet(boundMask, r - 1))
+        && (r > 0 ==> (!arrayGet(boundMask, r - 1)
+            && forall (j: Int) -> (0 <= j && j < r - 1) ==> arrayGet(boundMask, j)))
 = {
     let i = cellNew(0);
-    let missingIdx = cellNew(0);
-    while (cellGet(i) < expected && cellGet(missingIdx) == 0)
+    while (cellGet(i) < expected && arrayGet(boundMask, cellGet(i)))
         invariant 0 <= cellGet(i) && cellGet(i) <= expected
-        invariant 0 <= cellGet(missingIdx) && cellGet(missingIdx) <= cellGet(i)
-        invariant cellGet(missingIdx) == 0 ==> forall (j: Int) -> (0 <= j && j < cellGet(i)) ==> arrayGet(boundMask, j)
-        invariant cellGet(missingIdx) > 0 ==> !arrayGet(boundMask, cellGet(missingIdx) - 1)
+        invariant forall (j: Int) -> (0 <= j && j < cellGet(i)) ==> arrayGet(boundMask, j)
         decreases expected - cellGet(i)
     {
-        let k = cellGet(i);
-        if (!arrayGet(boundMask, k)) cellSet(missingIdx, k + 1) else ();
-        cellSet(i, k + 1)
+        cellSet(i, cellGet(i) + 1)
     };
-    cellGet(missingIdx)
+    let k = cellGet(i);
+    if (k < expected) k + 1 else 0
 }
 
 verified def isValidColIndex(colIdx: Int, ncols: Int): Bool

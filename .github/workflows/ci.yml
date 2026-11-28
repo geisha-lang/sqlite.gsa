@@ -78,7 +78,11 @@ jobs:
           geisha check
           geisha verify
           geisha fetch
-          SQL_SRC="$(find "$HOME/.geisha/cache/p" -maxdepth 1 -type d -name 'sql-*' | head -n 1)/src"
+          SQL_SHA="$(awk -F'"' '/sha256 =/ {print substr($2,1,12); exit}' geisha.lock)"
+          SQL_REV="$(awk -F'"' '/rev =/ {print substr($2,1,8); exit}' geisha.lock)"
+          SQL_SRC="$(ls -d "$HOME"/.geisha/cache/p/sql-*"$SQL_SHA"*/src 2>/dev/null | head -n 1)"
+          [ -n "$SQL_SRC" ] || SQL_SRC="$(ls -d "$HOME"/.geisha/cache/p/sql-*"$SQL_REV"*/src 2>/dev/null | head -n 1)"
+          [ -n "$SQL_SRC" ] || SQL_SRC="$(ls -d "$HOME"/.geisha/cache/p/sql-*/src | head -n 1)"
           geisha verify --pkg sqlite=src --pkg "sql=${SQL_SRC}" --dep sqlite:sql=sql --src-root src tests/spec.gsa
           geisha doc sqlite >/dev/null
           geisha test
