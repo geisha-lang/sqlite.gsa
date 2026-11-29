@@ -116,74 +116,169 @@ pub def sqliteVersion(): String = {
 def copyPtrStr(p: Ptr): String =
     if (ptrIsNull(p)) "" else ptrToString(p)
 
-def mapSqliteErrKind(code: Int): SqlErrKind =
-    if (code == 5 || code == 6) ErrBusy
-    else if (code == 19) ErrConstraint
-    else if (code == 14 || code == 26 || code == 23) ErrConnect
-    else if (code == 20) ErrTypeMismatch
-    else if (code == 8 || code == 21 || code == 25) ErrState
-    else if (code == 1) ErrSyntax
-    else ErrInternal
+verified def mapSqliteErrKind(code: Int): SqlErrKind
+    ensures r ->
+        if (code == 5 || code == 6) match r { ErrBusy -> true, _ -> false }
+        else if (code == 19) match r { ErrConstraint -> true, _ -> false }
+        else if (code == 14 || code == 26 || code == 23) match r { ErrConnect -> true, _ -> false }
+        else if (code == 20) match r { ErrTypeMismatch -> true, _ -> false }
+        else if (code == 8 || code == 21 || code == 25) match r { ErrState -> true, _ -> false }
+        else if (code == 1) match r { ErrSyntax -> true, _ -> false }
+        else match r { ErrInternal -> true, _ -> false }
+= if (code == 5 || code == 6) ErrBusy
+  else if (code == 19) ErrConstraint
+  else if (code == 14 || code == 26 || code == 23) ErrConnect
+  else if (code == 20) ErrTypeMismatch
+  else if (code == 8 || code == 21 || code == 25) ErrState
+  else if (code == 1) ErrSyntax
+  else ErrInternal
+
+verified def selectErrMsg(msg: String, fallbackMsg: String): String
+    ensures r -> (strLen(msg) > 0 ==> strLen(r) == strLen(msg))
+        && (strLen(msg) <= 0 ==> strLen(r) == strLen(fallbackMsg))
+= if (strLen(msg) > 0) msg else fallbackMsg
 
 def lastSqliteErr(fallbackMsg: String): SqlErr = {
     let code = c_last_err_code();
     let ext = c_last_err_ext();
     let msgP = c_last_err_msg();
     let msg = copyPtrStr(msgP);
-    let finalMsg = if (strLen(msg) > 0) msg else fallbackMsg;
+    let finalMsg = selectErrMsg(msg, fallbackMsg);
     sqlErr(mapSqliteErrKind(code), code, ext, finalMsg)
 }
 
 /// Recommended default configuration for file-backed databases (`ReadWriteCreate`, `JournalWal`, `5000ms` busy timeout, `foreign_keys = ON`).
-pub def defaultConfig(): OpenConfig =
-    MkOpenConfig {
-        mode: ReadWriteCreate,
-        journal: JournalWal,
-        busyTimeoutMs: 5000,
-        foreignKeys: true,
-    }
+pub verified def defaultConfig(): OpenConfig
+    ensures r -> r.mode == ReadWriteCreate && r.journal == JournalWal && r.busyTimeoutMs == 5000 && r.foreignKeys
+= MkOpenConfig {
+    mode: ReadWriteCreate,
+    journal: JournalWal,
+    busyTimeoutMs: 5000,
+    foreignKeys: true,
+}
 
 /// Configuration for read-only connections.
-pub def readOnlyConfig(): OpenConfig =
-    MkOpenConfig {
-        mode: ReadOnly,
-        journal: JournalDelete,
-        busyTimeoutMs: 5000,
-        foreignKeys: true,
-    }
+pub verified def readOnlyConfig(): OpenConfig
+    ensures r -> r.mode == ReadOnly && r.journal == JournalDelete && r.busyTimeoutMs == 5000 && r.foreignKeys
+= MkOpenConfig {
+    mode: ReadOnly,
+    journal: JournalDelete,
+    busyTimeoutMs: 5000,
+    foreignKeys: true,
+}
 
 /// Configuration for `:memory:` databases.
-pub def inMemoryConfig(): OpenConfig =
-    MkOpenConfig {
-        mode: ReadWriteCreate,
-        journal: JournalMemory,
-        busyTimeoutMs: 0,
-        foreignKeys: true,
+pub verified def inMemoryConfig(): OpenConfig
+    ensures r -> r.mode == ReadWriteCreate && r.journal == JournalMemory && r.busyTimeoutMs == 0 && r.foreignKeys
+= MkOpenConfig {
+    mode: ReadWriteCreate,
+    journal: JournalMemory,
+    busyTimeoutMs: 0,
+    foreignKeys: true,
+}
+
+verified def openModeToInt(mode: OpenMode): Int
+    ensures r -> 0 <= r && r <= 2
+        && ((mode == ReadWriteCreate) ==> r == 0)
+        && ((mode == ReadWrite) ==> r == 1)
+        && ((mode == ReadOnly) ==> r == 2)
+= match mode {
+    ReadWriteCreate -> 0,
+    ReadWrite -> 1,
+    ReadOnly -> 2,
+}
+
+verified def journalPragmaSql(mode: OpenMode, isMemory: Bool, journal: JournalMode): Option String
+    ensures r -> match r {
+        None -> mode == ReadOnly || isMemory,
+        Some(sql) -> mode != ReadOnly && !isMemory && strLen(sql) > 0,
     }
+= match mode {
+    ReadOnly -> None,
+    _ ->
+        if (isMemory) None
+        else match journal {
+            JournalWal -> Some("PRAGMA journal_mode = WAL"),
+            JournalDelete -> Some("PRAGMA journal_mode = DELETE"),
+            JournalMemory -> Some("PRAGMA journal_mode = MEMORY"),
+        },
+}
+
+verified def clampNonNeg(n: Int): Int
+    ensures r -> r >= 0 && (n >= 0 ==> r == n) && (n < 0 ==> r == 0)
+= if (n >= 0) n else 0
+
+verified def hasSqliteParamPrefix(rawName: String): Bool
+    ensures r -> r ==> strLen(rawName) > 0
+= if (strLen(rawName) > 0) {
+    let b0 = strByteAt(rawName, 0);
+    b0 == 58 || b0 == 64 || b0 == 36
+} else false
+
+verified def normalizeSqliteParamName(rawName: String): String
+    ensures r -> strLen(r) >= 0
+        && (hasSqliteParamPrefix(rawName) ==> strLen(r) == strLen(rawName))
+        && ((!hasSqliteParamPrefix(rawName) && strLen(rawName) <= 1000000000) ==> strLen(r) == strLen(rawName) + 1)
+= if (hasSqliteParamPrefix(rawName)) rawName else strConcat(":", rawName)
+
+verified def isValidBindIndex(idx: Int, expected: Int): Bool
+    ensures r -> r <==> (1 <= idx && idx <= expected)
+= idx >= 1 && idx <= expected
+
+verified def findFirstMissingParamIdx(boundMask: MutArray Bool, expected: Int): Int
+    requires 0 <= expected && expected <= arrayLen(boundMask)
+    ensures r -> 0 <= r && r <= expected
+        && (r == 0 ==> forall (j: Int) -> (0 <= j && j < expected) ==> arrayGet(boundMask, j))
+        && (r > 0 ==> (!arrayGet(boundMask, r - 1)
+            && forall (j: Int) -> (0 <= j && j < r - 1) ==> arrayGet(boundMask, j)))
+= {
+    let i = cellNew(0);
+    while (cellGet(i) < expected && arrayGet(boundMask, cellGet(i)))
+        invariant 0 <= cellGet(i) && cellGet(i) <= expected
+        invariant forall (j: Int) -> (0 <= j && j < cellGet(i)) ==> arrayGet(boundMask, j)
+        decreases expected - cellGet(i)
+    {
+        cellSet(i, cellGet(i) + 1)
+    };
+    let k = cellGet(i);
+    if (k < expected) k + 1 else 0
+}
+
+verified def isValidColIndex(colIdx: Int, ncols: Int): Bool
+    ensures r -> r <==> (0 <= colIdx && colIdx < ncols)
+= colIdx >= 0 && colIdx < ncols
+
+verified def savepointSql(op: String, qname: String): String
+    ensures r -> (strLen(op) <= 1000000 && strLen(qname) <= 1000000) ==> strLen(r) == strLen(op) + 1 + strLen(qname)
+= strConcat(op, strConcat(" ", qname))
+
+verified def boolToI64(b: Bool): Int64
+    ensures r -> (b ==> r == intToI64(1)) && (!b ==> r == intToI64(0))
+= if (b) intToI64(1) else intToI64(0)
+
+verified def mapStepResult(rc: Int): Option StepResult
+    ensures r -> match r {
+        Some(StepRow) -> rc == 1,
+        Some(StepDone) -> rc == 0,
+        None -> rc != 0 && rc != 1,
+    }
+= if (rc == 1) Some(StepRow)
+  else if (rc == 0) Some(StepDone)
+  else None
 
 def applyOpenPragmas(db: Db, path: String, cfg: OpenConfig): Result Void SqlErr = {
     if (cfg.foreignKeys) {
         execSimple(db, "PRAGMA foreign_keys = ON")?
     } else ();
-    match cfg.mode {
-        ReadOnly -> Ok(()),
-        _ ->
-            if (path == ":memory:") Ok(())
-            else match cfg.journal {
-                JournalWal -> execSimple(db, "PRAGMA journal_mode = WAL"),
-                JournalDelete -> execSimple(db, "PRAGMA journal_mode = DELETE"),
-                JournalMemory -> execSimple(db, "PRAGMA journal_mode = MEMORY"),
-            },
+    match journalPragmaSql(cfg.mode, path == ":memory:", cfg.journal) {
+        None -> Ok(()),
+        Some(pragma) -> execSimple(db, pragma),
     }
 }
 
 /// Open a SQLite database with explicit `OpenConfig`.
 pub def openDbWith(path: String, cfg: OpenConfig): Result Db SqlErr = {
-    let modeInt = match cfg.mode {
-        ReadWriteCreate -> 0,
-        ReadWrite -> 1,
-        ReadOnly -> 2,
-    };
+    let modeInt = openModeToInt(cfg.mode);
     let fp = c_adopt_db(c_open_raw(path, modeInt));
     let isOpen = withForeignPtr(fp, (p) -> c_db_is_open(p) != 0);
     if (!isOpen) {
@@ -342,7 +437,7 @@ pub def stmtBindVal(stmt: Stmt, idx: Int, v: SqlVal): Result Void SqlErr = match
     MkStmt(fp) -> {
         let rc = match v {
             SqlNull -> withForeignPtr(fp, (sp) -> c_bind_null(sp, idx)),
-            SqlBool(b) -> withForeignPtr(fp, (sp) -> c_bind_i64(sp, idx, if (b) intToI64(1) else intToI64(0))),
+            SqlBool(b) -> withForeignPtr(fp, (sp) -> c_bind_i64(sp, idx, boolToI64(b))),
             SqlInt(n) -> withForeignPtr(fp, (sp) -> c_bind_i64(sp, idx, n)),
             SqlFloat(x) -> withForeignPtr(fp, (sp) -> c_bind_f64(sp, idx, x)),
             SqlText(s) -> withForeignPtr(fp, (sp) -> c_bind_text(sp, idx, s, strLen(s))),
@@ -392,21 +487,19 @@ pub def stmtBindAll(stmt: Stmt, params: List SqlVal): Result Void SqlErr = match
 pub def stmtBindNamed(stmt: Stmt, named: List SqlParam): Result Void SqlErr = match stmt {
     MkStmt(fp) -> {
         stmtClearBindings(stmt)?;
-        let expected = withForeignPtr(fp, (sp) -> c_bind_param_count(sp));
+        let rawExpected = withForeignPtr(fp, (sp) -> c_bind_param_count(sp));
+        let expected = if (rawExpected >= 0) rawExpected else 0;
         let boundMask = arrayNew(expected, false);
         let cur = cellNew(named);
         let errCell: Cell (Option SqlErr) = cellNew(None);
-        while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
+        while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } })
+            invariant arrayLen(boundMask) == expected
+        {
             match cellGet(cur) {
                 Cons(SqlParam(rawName, v), rest) -> {
-                    let key =
-                        if (strLen(rawName) > 0 && (strByteAt(rawName, 0) == 58 || strByteAt(rawName, 0) == 64 || strByteAt(rawName, 0) == 36)) {
-                            rawName
-                        } else {
-                            ":" + rawName
-                        };
+                    let key = normalizeSqliteParamName(rawName);
                     let idx = withForeignPtr(fp, (sp) -> c_bind_param_index(sp, key));
-                    if (idx <= 0 || idx > expected) {
+                    if (!isValidBindIndex(idx, expected)) {
                         cellSet(errCell, Some(sqlErr(ErrSyntax, 0, 0, "unknown SQLite named parameter '" + key + "'")))
                     } else {
                         match stmtBindVal(stmt, idx, v) {
@@ -422,15 +515,9 @@ pub def stmtBindNamed(stmt: Stmt, named: List SqlParam): Result Void SqlErr = ma
         match cellGet(errCell) {
             Some(e) -> Err(e),
             None -> {
-                let i = cellNew(0);
-                let missingIdx = cellNew(0);
-                while (cellGet(i) < expected && cellGet(missingIdx) == 0) {
-                    let k = cellGet(i);
-                    if (!arrayGet(boundMask, k)) cellSet(missingIdx, k + 1) else ();
-                    cellSet(i, k + 1)
-                };
-                if (cellGet(missingIdx) > 0) {
-                    Err(sqlErr(ErrState, 0, 0, "missing SQLite bind parameter at index " + intToStr(cellGet(missingIdx))))
+                let missingIdx = findFirstMissingParamIdx(boundMask, expected);
+                if (missingIdx > 0) {
+                    Err(sqlErr(ErrState, 0, 0, "missing SQLite bind parameter at index " + intToStr(missingIdx)))
                 } else {
                     Ok(())
                 }
@@ -443,9 +530,10 @@ pub def stmtBindNamed(stmt: Stmt, named: List SqlParam): Result Void SqlErr = ma
 pub def stmtStep(stmt: Stmt): Result StepResult SqlErr = match stmt {
     MkStmt(fp) -> {
         let rc = withForeignPtr(fp, (sp) -> c_step(sp));
-        if (rc == 1) Ok(StepRow)
-        else if (rc == 0) Ok(StepDone)
-        else Err(lastSqliteErr("sqlite3_step failed"))
+        match mapStepResult(rc) {
+            Some(sr) -> Ok(sr),
+            None -> Err(lastSqliteErr("sqlite3_step failed")),
+        }
     },
 }
 
@@ -482,9 +570,13 @@ pub def stmtColVal(stmt: Stmt, col: Int): SqlVal = match stmt {
 
 /// Read the current row into an `ImmArray SqlVal`.
 def readCurrentRowVals(stmt: Stmt, ncols: Int): ImmArray SqlVal = {
-    let arr = arrayNew(ncols, SqlNull);
+    let safeN = clampNonNeg(ncols);
+    let arr = arrayNew(safeN, SqlNull);
     let c = cellNew(0);
-    while (cellGet(c) < ncols) {
+    while (cellGet(c) < safeN)
+        invariant 0 <= cellGet(c) && cellGet(c) <= safeN
+        invariant arrayLen(arr) == safeN
+    {
         let idx = cellGet(c);
         arraySet(arr, idx, stmtColVal(stmt, idx));
         cellSet(c, idx + 1)
@@ -494,10 +586,13 @@ def readCurrentRowVals(stmt: Stmt, ncols: Int): ImmArray SqlVal = {
 
 /// Materialize all remaining rows of an already-bound `Stmt` into `SqlRows`.
 pub def stmtQueryRows(stmt: Stmt): Result SqlRows SqlErr = {
-    let ncols = stmtColCount(stmt);
+    let ncols = clampNonNeg(stmtColCount(stmt));
     let namesArr = arrayNew(ncols, "");
     let c = cellNew(0);
-    while (cellGet(c) < ncols) {
+    while (cellGet(c) < ncols)
+        invariant 0 <= cellGet(c) && cellGet(c) <= ncols
+        invariant arrayLen(namesArr) == ncols
+    {
         let idx = cellGet(c);
         arraySet(namesArr, idx, stmtColName(stmt, idx));
         cellSet(c, idx + 1)
@@ -516,11 +611,14 @@ pub def stmtQueryRows(stmt: Stmt): Result SqlRows SqlErr = {
     match cellGet(errCell) {
         Some(e) -> Err(e),
         None -> {
-            let n = vecLen(rowsVec);
+            let n = clampNonNeg(vecLen(rowsVec));
             let emptyR = arrayFreeze(arrayNew(0, SqlNull));
             let out = arrayNew(n, emptyR);
             let i = cellNew(0);
-            while (cellGet(i) < n) {
+            while (cellGet(i) < n)
+                invariant 0 <= cellGet(i) && cellGet(i) <= n
+                invariant arrayLen(out) == n
+            {
                 let idx = cellGet(i);
                 arraySet(out, idx, vecGetOr(rowsVec, idx, emptyR));
                 cellSet(i, idx + 1)
@@ -532,10 +630,13 @@ pub def stmtQueryRows(stmt: Stmt): Result SqlRows SqlErr = {
 
 /// Streaming fold over an already-bound `Stmt` with zero full-result materialization.
 pub def foldStmt(stmt: Stmt, init: a, stepFn: (a, SqlRow) -> Result a SqlErr): Result a SqlErr = {
-    let ncols = stmtColCount(stmt);
+    let ncols = clampNonNeg(stmtColCount(stmt));
     let namesArr = arrayNew(ncols, "");
     let c = cellNew(0);
-    while (cellGet(c) < ncols) {
+    while (cellGet(c) < ncols)
+        invariant 0 <= cellGet(c) && cellGet(c) <= ncols
+        invariant arrayLen(namesArr) == ncols
+    {
         let idx = cellGet(c);
         arraySet(namesArr, idx, stmtColName(stmt, idx));
         cellSet(c, idx + 1)
@@ -632,19 +733,19 @@ pub instance SqlConn Db {
 /// Nested savepoint transaction (`SAVEPOINT` / `RELEASE` / `ROLLBACK TO`) with safe identifier quoting and rollback on `RELEASE` failure.
 pub def withSavepoint(db: Db, name: String, body: () -> Result a SqlErr): Result a SqlErr = {
     let qname = quoteIdent(DialectSqlite, name);
-    execSimple(db, "SAVEPOINT " + qname)?;
+    execSimple(db, savepointSql("SAVEPOINT", qname))?;
     match body() {
-        Ok(v) -> match execSimple(db, "RELEASE SAVEPOINT " + qname) {
+        Ok(v) -> match execSimple(db, savepointSql("RELEASE SAVEPOINT", qname)) {
             Ok(_) -> Ok(v),
             Err(re) -> {
-                let _ = execSimple(db, "ROLLBACK TO SAVEPOINT " + qname);
-                let _ = execSimple(db, "RELEASE SAVEPOINT " + qname);
+                let _ = execSimple(db, savepointSql("ROLLBACK TO SAVEPOINT", qname));
+                let _ = execSimple(db, savepointSql("RELEASE SAVEPOINT", qname));
                 Err(re)
             },
         },
         Err(e) -> {
-            let _ = execSimple(db, "ROLLBACK TO SAVEPOINT " + qname);
-            let _ = execSimple(db, "RELEASE SAVEPOINT " + qname);
+            let _ = execSimple(db, savepointSql("ROLLBACK TO SAVEPOINT", qname));
+            let _ = execSimple(db, savepointSql("RELEASE SAVEPOINT", qname));
             Err(e)
         },
     }
@@ -663,7 +764,7 @@ def streamColumnToArray(
     withStmt(db, sqlStr, (st) -> {
         stmtBindAll(st, params)?;
         let ncols = stmtColCount(st);
-        if (colIdx < 0 || colIdx >= ncols) {
+        if (!isValidColIndex(colIdx, ncols)) {
             Err(sqlErr(ErrNotFound, 0, 0, "column index " + intToStr(colIdx) + " out of bounds (colCount=" + intToStr(ncols) + ")"))
         } else {
             let v: Vec a = vecNew();
@@ -680,10 +781,13 @@ def streamColumnToArray(
             match cellGet(errCell) {
                 Some(e) -> Err(e),
                 None -> {
-                    let n = vecLen(v);
+                    let n = clampNonNeg(vecLen(v));
                     let arr = arrayNew(n, defaultVal);
                     let i = cellNew(0);
-                    while (cellGet(i) < n) {
+                    while (cellGet(i) < n)
+                        invariant 0 <= cellGet(i) && cellGet(i) <= n
+                        invariant arrayLen(arr) == n
+                    {
                         let k = cellGet(i);
                         arraySet(arr, k, vecGetOr(v, k, defaultVal));
                         cellSet(i, k + 1)

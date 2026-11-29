@@ -13,9 +13,11 @@ use sys.io.eprintLn
 use sys.proc.exit
 
 use sqlite.{
-    Db, Stmt, OpenConfig, MkOpenConfig, ReadWriteCreate, JournalMemory,
+    Db, Stmt, OpenConfig, MkOpenConfig, ReadWriteCreate, ReadWrite, ReadOnly,
+    JournalWal, JournalDelete, JournalMemory,
     StepRow, StepDone,
-    sqliteVersion, openDb, openDbWith, openMemory, openReadOnly, dbIsOpen, closeDb,
+    sqliteVersion, defaultConfig, readOnlyConfig, inMemoryConfig,
+    openDb, openDbWith, openMemory, openReadOnly, dbIsOpen, closeDb,
     withDb, withMemoryDb, execSimple,
     lastInsertRowId, changes, totalChanges, walCheckpoint, backupTo,
     prepare, closeStmt, withStmt, stmtReset, stmtBindAll, stmtBindNamed, stmtStep,
@@ -23,7 +25,7 @@ use sqlite.{
     queryColFloatArray, queryColInt64Array, queryColStrArray,
     SqlBytes, bytesEmpty, bytesFromList, bytesLen, bytesEq,
     SqlVal, SqlNull, SqlInt, SqlFloat, SqlText, SqlBlob,
-    SqlErr, ErrConstraint, ErrNotFound, ErrInternal, ErrState, ErrSyntax, sqlErr, formatSqlErr,
+    SqlErr, ErrConnect, ErrConstraint, ErrNotFound, ErrInternal, ErrState, ErrSyntax, sqlErr, formatSqlErr,
     ToRow, toRowFields, (:=), p,
     SqlRow, rowGet,
     RowDecoder, (|>), succeed, col, colOpt, colAt, i64, float, text, blob,
@@ -282,13 +284,21 @@ def testAdversarialEdges(): Result Void SqlErr =
         let retChanges = execSql(db, "INSERT INTO parent VALUES (?), (?) RETURNING id", [p(10), p(11)])?;
         checkSql(retChanges == intToI64(2), "INSERT RETURNING changes == 2")?;
 
-        // 5. stmtBindNamed clears stale bindings & rejects omitted params
+        // 5. stmtBindNamed clears stale bindings, preserves `:`/`@`/`$` prefixes, and rejects omitted params
         withStmt(db, "SELECT :v AS v", (st) -> {
-            stmtBindNamed(st, ["v" := 777])?;
-            let _ = stmtStep(st)?;
+            stmtBindNamed(st, [":v" := 777])?;
+            let step1 = stmtStep(st)?;
+            checkSql(step1 == StepRow, "expected StepRow for :v")?;
             stmtReset(st)?;
             let missingRes = stmtBindNamed(st, Nil);
             checkSql(match missingRes { Err(_) -> true, Ok(_) -> false }, "stmtBindNamed must reject omitted parameter after reset")
+        })?;
+        withStmt(db, "SELECT @a + $b AS s", (st) -> {
+            stmtBindNamed(st, ["@a" := 10, "$b" := 32])?;
+            let step2 = stmtStep(st)?;
+            checkSql(step2 == StepRow, "expected StepRow for @a/$b")?;
+            let stepDone = stmtStep(st)?;
+            checkSql(stepDone == StepDone, "expected StepDone after single row")
         })?;
 
         // 6. Columnar OOB colIdx returns ErrNotFound; >32-bit Int64 -> Float exact
@@ -391,9 +401,36 @@ def testWalBackupAndGc(): Result Void String = {
     Ok(())
 }
 
+verified def checkVerifiedConfigsAndHelpers(): Bool
+    ensures r -> r
+= {
+    let dc = defaultConfig();
+    let rc = readOnlyConfig();
+    let mc = inMemoryConfig();
+    dc.mode == ReadWriteCreate && dc.journal == JournalWal && dc.busyTimeoutMs == 5000 && dc.foreignKeys
+        && rc.mode == ReadOnly && rc.journal == JournalDelete && rc.busyTimeoutMs == 5000 && rc.foreignKeys
+        && mc.mode == ReadWriteCreate && mc.journal == JournalMemory && mc.busyTimeoutMs == 0 && mc.foreignKeys
+}
+
+def testContractsRegression(): Result Void SqlErr = {
+    checkSql(checkVerifiedConfigsAndHelpers(), "verified OpenConfig contracts failed")?;
+    let missingDbRes = openDbWith("/nonexistent_dir_geisha_test/db.sqlite", MkOpenConfig {
+        mode: ReadWrite,
+        journal: JournalDelete,
+        busyTimeoutMs: 100,
+        foreignKeys: true,
+    });
+    let connectErrOk = match missingDbRes {
+        Err(e) -> match e.kind { ErrConnect -> true, _ -> false },
+        Ok(db) -> { closeDb(db); false },
+    };
+    checkSql(connectErrOk, "expected ErrConnect opening missing ReadWrite db")
+}
+
 def runAll(): Result Void String = {
     let ver = sqliteVersion();
     if (strLen(ver) < 5) Err("sqliteVersion empty")? else ();
+    mapSqlRes(testContractsRegression())?;
     mapSqlRes(testMigrationsCrudAndBlob())?;
     mapSqlRes(testTxAndSavepoint())?;
     mapSqlRes(testDslFoldAndColumnar())?;
