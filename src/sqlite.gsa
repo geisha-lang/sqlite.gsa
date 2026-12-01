@@ -26,9 +26,9 @@ use sql.conn.{SqlConn, SqlDialect, DialectSqlite, quoteIdent, bindNamedSql, dbEx
 
 extern noalloc "gs_sqlite_last_err_code" def c_last_err_code(): Int
 extern noalloc "gs_sqlite_last_err_ext" def c_last_err_ext(): Int
-extern noalloc "gs_sqlite_last_err_msg" def c_last_err_msg(): Ptr
+extern noalloc "gs_sqlite_last_err_msg" def c_last_err_msg(): Option Ptr
 extern noalloc "gs_sqlite_last_exec_changes" def c_last_exec_changes(): Int64
-extern noalloc "gs_sqlite_libversion" def c_libversion(): Ptr
+extern noalloc "gs_sqlite_libversion" def c_libversion(): Option Ptr
 
 extern "gs_sqlite_open_raw" def c_open_raw(path: String, mode: Int): Ptr
 extern noalloc "gs_sqlite_adopt_db" def c_adopt_db(raw: Ptr): ForeignPtr
@@ -57,13 +57,13 @@ extern noalloc "gs_sqlite_bind_text" def c_bind_text(st: ScopedPtr, idx: Int, s:
 extern noalloc "gs_sqlite_bind_blob" def c_bind_blob(st: ScopedPtr, idx: Int, p: Ptr, len: Int): Int
 extern "gs_sqlite_step" def c_step(st: ScopedPtr): Int
 extern noalloc "gs_sqlite_col_count" def c_col_count(st: ScopedPtr): Int
-extern noalloc "gs_sqlite_col_name" def c_col_name(st: ScopedPtr, col: Int): Ptr
+extern noalloc "gs_sqlite_col_name" def c_col_name(st: ScopedPtr, col: Int): Option Ptr
 extern noalloc "gs_sqlite_col_type" def c_col_type(st: ScopedPtr, col: Int): Int
 extern noalloc "gs_sqlite_col_i64" def c_col_i64(st: ScopedPtr, col: Int): Int64
 extern noalloc "gs_sqlite_col_f64" def c_col_f64(st: ScopedPtr, col: Int): Float
 extern noalloc "gs_sqlite_col_bytes" def c_col_bytes(st: ScopedPtr, col: Int): Int
-extern noalloc "gs_sqlite_col_text_ptr" def c_col_text_ptr(st: ScopedPtr, col: Int): Ptr
-extern noalloc "gs_sqlite_col_blob_ptr" def c_col_blob_ptr(st: ScopedPtr, col: Int): Ptr
+extern noalloc "gs_sqlite_col_text_ptr" def c_col_text_ptr(st: ScopedPtr, col: Int): Option Ptr
+extern noalloc "gs_sqlite_col_blob_ptr" def c_col_blob_ptr(st: ScopedPtr, col: Int): Option Ptr
 
 // ---- Handle & Configuration Types ----
 
@@ -108,13 +108,15 @@ pub data StepResult : Eq {
 }
 
 /// Return the linked SQLite library version string (e.g. `"3.54.0"`).
-pub def sqliteVersion(): String = {
-    let p = c_libversion();
-    if (ptrIsNull(p)) "" else ptrToString(p)
+pub def sqliteVersion(): String = match c_libversion() {
+    None -> "",
+    Some(p) -> ptrToString(p),
 }
 
-def copyPtrStr(p: Ptr): String =
-    if (ptrIsNull(p)) "" else ptrToString(p)
+def copyPtrStr(p: Option Ptr): String = match p {
+    None -> "",
+    Some(raw) -> ptrToString(raw),
+}
 
 verified def mapSqliteErrKind(code: Int): SqlErrKind
     ensures r ->
@@ -556,14 +558,16 @@ pub def stmtColVal(stmt: Stmt, col: Int): SqlVal = match stmt {
         else if (ty == 2) SqlFloat(c_col_f64(sp, col))
         else if (ty == 3) {
             let nb = c_col_bytes(sp, col);
-            let tp = c_col_text_ptr(sp, col);
-            if (nb <= 0 || ptrIsNull(tp)) SqlText("")
-            else SqlText(ptrSliceToString(tp, nb))
+            match c_col_text_ptr(sp, col) {
+                Some(tp) if (nb > 0) -> SqlText(ptrSliceToString(tp, nb)),
+                _ -> SqlText(""),
+            }
         } else {
             let nb = c_col_bytes(sp, col);
-            let bp = c_col_blob_ptr(sp, col);
-            if (nb <= 0 || ptrIsNull(bp)) SqlBlob(bytesEmpty())
-            else SqlBlob(bytesFromPtr(bp, nb))
+            match c_col_blob_ptr(sp, col) {
+                Some(bp) if (nb > 0) -> SqlBlob(bytesFromPtr(bp, nb)),
+                _ -> SqlBlob(bytesEmpty()),
+            }
         }
     }),
 }
@@ -820,8 +824,10 @@ pub def queryColStrArray(db: Db, sqlStr: String, params: List SqlVal, colIdx: In
         if (c_col_type(sp, colIdx) == 5) ""
         else {
             let nb = c_col_bytes(sp, colIdx);
-            let tp = c_col_text_ptr(sp, colIdx);
-            if (nb <= 0 || ptrIsNull(tp)) "" else ptrSliceToString(tp, nb)
+            match c_col_text_ptr(sp, colIdx) {
+                Some(tp) if (nb > 0) -> ptrSliceToString(tp, nb),
+                _ -> "",
+            }
         }
     )
 
