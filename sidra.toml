@@ -1,13 +1,13 @@
 name = "sqlite"
-version = "0.1.0"
+version = "0.2.0"
 src_dir = "src"
-tests = ["tests/spec.gsa"]
+tests = ["tests/spec.sdr"]
 
 [deps]
-sql = { git = "github.com/geisha-lang/sql.gsa", version = "0.1.1" }
+sql = { git = "github.com/sidra-lang/sql.sdr", version = "0.2.0" }
 
 [target.native]
-c_sources = ["native/gs_sqlite.c"]
+c_sources = ["native/sdr_sqlite.c"]
 
 [[target.native.when]]
 os = "macos"
@@ -18,5 +18,5 @@ os = "linux"
 pkg_config = "sqlite3"
 
 [target.ios]
-c_sources = ["native/gs_sqlite.c"]
+c_sources = ["native/sdr_sqlite.c"]
 link_flags = ["-lsqlite3"]

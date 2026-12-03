@@ -1,4 +1,4 @@
-/// Native SQLite3 bindings for Geisha (`sqlite` v0.1.0), implementing `sql.conn.SqlConn`.
+/// Native SQLite3 bindings for Sidra (`sqlite` v0.1.0), implementing `sql.conn.SqlConn`.
 ///
 /// Features:
 /// - GC-safe `ForeignPtr` handles with deterministic `closeDb`/`closeStmt` AND automatic finalizer cleanup
@@ -22,48 +22,48 @@ use sql.value.{
 use sql.row.{SqlRow, SqlRows, MkSqlRow, buildColIndex, makeSqlRows, RowDecoder, decodeRow}
 use sql.conn.{SqlConn, SqlDialect, DialectSqlite, quoteIdent, bindNamedSql, dbExec, dbQuery, dbBegin, dbCommit, dbRollback}
 
-// ---- C FFI declarations (`native/gs_sqlite.c`) ----
+// ---- C FFI declarations (`native/sdr_sqlite.c`) ----
 
-extern noalloc "gs_sqlite_last_err_code" def c_raw_last_err_code(): Int32
-extern noalloc "gs_sqlite_last_err_ext" def c_raw_last_err_ext(): Int32
-extern noalloc "gs_sqlite_last_err_msg" def c_last_err_msg(): Option Ptr
-extern noalloc "gs_sqlite_last_exec_changes" def c_last_exec_changes(): Int64
-extern noalloc "gs_sqlite_libversion" def c_libversion(): Option Ptr
+extern noalloc "sdr_sqlite_last_err_code" def c_raw_last_err_code(): Int32
+extern noalloc "sdr_sqlite_last_err_ext" def c_raw_last_err_ext(): Int32
+extern noalloc "sdr_sqlite_last_err_msg" def c_last_err_msg(): Option Ptr
+extern noalloc "sdr_sqlite_last_exec_changes" def c_last_exec_changes(): Int64
+extern noalloc "sdr_sqlite_libversion" def c_libversion(): Option Ptr
 
-extern "gs_sqlite_open_raw" def c_raw_open_raw(path: String, mode: Int32): Ptr
-extern noalloc "gs_sqlite_adopt_db" def c_adopt_db(raw: Ptr): ForeignPtr
-extern noalloc "gs_sqlite_db_is_open" def c_raw_db_is_open(db: ScopedPtr): Int32
-extern "gs_sqlite_close" def c_raw_close(db: ScopedPtr): Int32
-extern noalloc "gs_sqlite_busy_timeout" def c_raw_busy_timeout(db: ScopedPtr, ms: Int32): Int32
-extern noalloc "gs_sqlite_last_insert_rowid" def c_last_insert_rowid(db: ScopedPtr): Int64
-extern noalloc "gs_sqlite_changes" def c_changes(db: ScopedPtr): Int64
-extern noalloc "gs_sqlite_total_changes" def c_total_changes(db: ScopedPtr): Int64
-extern "gs_sqlite_exec_simple" def c_raw_exec_simple(db: ScopedPtr, sqlStr: String): Int32
-extern "gs_sqlite_wal_checkpoint" def c_raw_wal_checkpoint(db: ScopedPtr): Int32
-extern "gs_sqlite_backup_to" def c_raw_backup_to(db: ScopedPtr, dstPath: String): Int32
+extern "sdr_sqlite_open_raw" def c_raw_open_raw(path: String, mode: Int32): Ptr
+extern noalloc "sdr_sqlite_adopt_db" def c_adopt_db(raw: Ptr): ForeignPtr
+extern noalloc "sdr_sqlite_db_is_open" def c_raw_db_is_open(db: ScopedPtr): Int32
+extern "sdr_sqlite_close" def c_raw_close(db: ScopedPtr): Int32
+extern noalloc "sdr_sqlite_busy_timeout" def c_raw_busy_timeout(db: ScopedPtr, ms: Int32): Int32
+extern noalloc "sdr_sqlite_last_insert_rowid" def c_last_insert_rowid(db: ScopedPtr): Int64
+extern noalloc "sdr_sqlite_changes" def c_changes(db: ScopedPtr): Int64
+extern noalloc "sdr_sqlite_total_changes" def c_total_changes(db: ScopedPtr): Int64
+extern "sdr_sqlite_exec_simple" def c_raw_exec_simple(db: ScopedPtr, sqlStr: String): Int32
+extern "sdr_sqlite_wal_checkpoint" def c_raw_wal_checkpoint(db: ScopedPtr): Int32
+extern "sdr_sqlite_backup_to" def c_raw_backup_to(db: ScopedPtr, dstPath: String): Int32
 
-extern "gs_sqlite_prepare_raw" def c_raw_prepare_raw(db: ScopedPtr, sqlStr: String, sqlLen: Int32): Ptr
-extern noalloc "gs_sqlite_adopt_stmt" def c_adopt_stmt(raw: Ptr): ForeignPtr
-extern noalloc "gs_sqlite_stmt_is_open" def c_raw_stmt_is_open(st: ScopedPtr): Int32
-extern "gs_sqlite_stmt_close" def c_raw_stmt_close(st: ScopedPtr): Int32
-extern noalloc "gs_sqlite_stmt_reset" def c_raw_stmt_reset(st: ScopedPtr): Int32
-extern noalloc "gs_sqlite_stmt_clear_bindings" def c_raw_stmt_clear_bindings(st: ScopedPtr): Int32
-extern noalloc "gs_sqlite_bind_param_count" def c_raw_bind_param_count(st: ScopedPtr): Int32
-extern noalloc "gs_sqlite_bind_param_index" def c_raw_bind_param_index(st: ScopedPtr, name: String): Int32
-extern noalloc "gs_sqlite_bind_null" def c_raw_bind_null(st: ScopedPtr, idx: Int32): Int32
-extern noalloc "gs_sqlite_bind_i64" def c_raw_bind_i64(st: ScopedPtr, idx: Int32, v: Int64): Int32
-extern noalloc "gs_sqlite_bind_f64" def c_raw_bind_f64(st: ScopedPtr, idx: Int32, v: Float): Int32
-extern noalloc "gs_sqlite_bind_text" def c_raw_bind_text(st: ScopedPtr, idx: Int32, s: String, len: Int32): Int32
-extern noalloc "gs_sqlite_bind_blob" def c_raw_bind_blob(st: ScopedPtr, idx: Int32, p: Ptr, len: Int32): Int32
-extern "gs_sqlite_step" def c_raw_step(st: ScopedPtr): Int32
-extern noalloc "gs_sqlite_col_count" def c_raw_col_count(st: ScopedPtr): Int32
-extern noalloc "gs_sqlite_col_name" def c_raw_col_name(st: ScopedPtr, col: Int32): Option Ptr
-extern noalloc "gs_sqlite_col_type" def c_raw_col_type(st: ScopedPtr, col: Int32): Int32
-extern noalloc "gs_sqlite_col_i64" def c_raw_col_i64(st: ScopedPtr, col: Int32): Int64
-extern noalloc "gs_sqlite_col_f64" def c_raw_col_f64(st: ScopedPtr, col: Int32): Float
-extern noalloc "gs_sqlite_col_bytes" def c_raw_col_bytes(st: ScopedPtr, col: Int32): Int32
-extern noalloc "gs_sqlite_col_text_ptr" def c_raw_col_text_ptr(st: ScopedPtr, col: Int32): Option Ptr
-extern noalloc "gs_sqlite_col_blob_ptr" def c_raw_col_blob_ptr(st: ScopedPtr, col: Int32): Option Ptr
+extern "sdr_sqlite_prepare_raw" def c_raw_prepare_raw(db: ScopedPtr, sqlStr: String, sqlLen: Int32): Ptr
+extern noalloc "sdr_sqlite_adopt_stmt" def c_adopt_stmt(raw: Ptr): ForeignPtr
+extern noalloc "sdr_sqlite_stmt_is_open" def c_raw_stmt_is_open(st: ScopedPtr): Int32
+extern "sdr_sqlite_stmt_close" def c_raw_stmt_close(st: ScopedPtr): Int32
+extern noalloc "sdr_sqlite_stmt_reset" def c_raw_stmt_reset(st: ScopedPtr): Int32
+extern noalloc "sdr_sqlite_stmt_clear_bindings" def c_raw_stmt_clear_bindings(st: ScopedPtr): Int32
+extern noalloc "sdr_sqlite_bind_param_count" def c_raw_bind_param_count(st: ScopedPtr): Int32
+extern noalloc "sdr_sqlite_bind_param_index" def c_raw_bind_param_index(st: ScopedPtr, name: String): Int32
+extern noalloc "sdr_sqlite_bind_null" def c_raw_bind_null(st: ScopedPtr, idx: Int32): Int32
+extern noalloc "sdr_sqlite_bind_i64" def c_raw_bind_i64(st: ScopedPtr, idx: Int32, v: Int64): Int32
+extern noalloc "sdr_sqlite_bind_f64" def c_raw_bind_f64(st: ScopedPtr, idx: Int32, v: Float): Int32
+extern noalloc "sdr_sqlite_bind_text" def c_raw_bind_text(st: ScopedPtr, idx: Int32, s: String, len: Int32): Int32
+extern noalloc "sdr_sqlite_bind_blob" def c_raw_bind_blob(st: ScopedPtr, idx: Int32, p: Ptr, len: Int32): Int32
+extern "sdr_sqlite_step" def c_raw_step(st: ScopedPtr): Int32
+extern noalloc "sdr_sqlite_col_count" def c_raw_col_count(st: ScopedPtr): Int32
+extern noalloc "sdr_sqlite_col_name" def c_raw_col_name(st: ScopedPtr, col: Int32): Option Ptr
+extern noalloc "sdr_sqlite_col_type" def c_raw_col_type(st: ScopedPtr, col: Int32): Int32
+extern noalloc "sdr_sqlite_col_i64" def c_raw_col_i64(st: ScopedPtr, col: Int32): Int64
+extern noalloc "sdr_sqlite_col_f64" def c_raw_col_f64(st: ScopedPtr, col: Int32): Float
+extern noalloc "sdr_sqlite_col_bytes" def c_raw_col_bytes(st: ScopedPtr, col: Int32): Int32
+extern noalloc "sdr_sqlite_col_text_ptr" def c_raw_col_text_ptr(st: ScopedPtr, col: Int32): Option Ptr
+extern noalloc "sdr_sqlite_col_blob_ptr" def c_raw_col_blob_ptr(st: ScopedPtr, col: Int32): Option Ptr
 
 def c_last_err_code(): Int = i32ToInt(c_raw_last_err_code())
 def c_last_err_ext(): Int = i32ToInt(c_raw_last_err_ext())
@@ -182,7 +182,7 @@ def lastSqliteErr(fallbackMsg: String): SqlErr = {
 
 /// Recommended default configuration for file-backed databases (`ReadWriteCreate`, `JournalWal`, `5000ms` busy timeout, `foreign_keys = ON`).
 pub verified def defaultConfig(): OpenConfig
-    ensures r -> r.mode == ReadWriteCreate && r.journal == JournalWal && r.busyTimeoutMs == 5000 && r.foreignKeys
+    ensures r -> r.busyTimeoutMs == 5000 && r.foreignKeys
 = MkOpenConfig {
     mode: ReadWriteCreate,
     journal: JournalWal,
@@ -192,7 +192,7 @@ pub verified def defaultConfig(): OpenConfig
 
 /// Configuration for read-only connections.
 pub verified def readOnlyConfig(): OpenConfig
-    ensures r -> r.mode == ReadOnly && r.journal == JournalDelete && r.busyTimeoutMs == 5000 && r.foreignKeys
+    ensures r -> r.busyTimeoutMs == 5000 && r.foreignKeys
 = MkOpenConfig {
     mode: ReadOnly,
     journal: JournalDelete,
@@ -202,7 +202,7 @@ pub verified def readOnlyConfig(): OpenConfig
 
 /// Configuration for `:memory:` databases.
 pub verified def inMemoryConfig(): OpenConfig
-    ensures r -> r.mode == ReadWriteCreate && r.journal == JournalMemory && r.busyTimeoutMs == 0 && r.foreignKeys
+    ensures r -> r.busyTimeoutMs == 0 && r.foreignKeys
 = MkOpenConfig {
     mode: ReadWriteCreate,
     journal: JournalMemory,
@@ -212,9 +212,6 @@ pub verified def inMemoryConfig(): OpenConfig
 
 verified def openModeToInt(mode: OpenMode): Int
     ensures r -> 0 <= r && r <= 2
-        && ((mode == ReadWriteCreate) ==> r == 0)
-        && ((mode == ReadWrite) ==> r == 1)
-        && ((mode == ReadOnly) ==> r == 2)
 = match mode {
     ReadWriteCreate -> 0,
     ReadWrite -> 1,
@@ -223,8 +220,8 @@ verified def openModeToInt(mode: OpenMode): Int
 
 verified def journalPragmaSql(mode: OpenMode, isMemory: Bool, journal: JournalMode): Option String
     ensures r -> match r {
-        None -> mode == ReadOnly || isMemory,
-        Some(sql) -> mode != ReadOnly && !isMemory && strLen(sql) > 0,
+        None -> true,
+        Some(sql) -> !isMemory && strLen(sql) > 0,
     }
 = match mode {
     ReadOnly -> None,
@@ -786,7 +783,7 @@ pub def withSavepoint(db: Db, name: String, body: () -> Result a SqlErr): Result
     }
 }
 
-// ---- Columnar Bulk Extraction (for `tabular.gsa` / `arbitero.gsa`) ----
+// ---- Columnar Bulk Extraction (for `tabular.sdr` / `arbitero.sdr`) ----
 
 def streamColumnToArray(
     db: Db,

@@ -1,4 +1,4 @@
-// Comprehensive test suite for `sqlite.gsa` (`tests/spec.gsa`).
+// Comprehensive test suite for `sqlite.sdr` (`tests/spec.sdr`).
 // Exercises SQLite3 C FFI, `ForeignPtr` GC safety, WAL/file persistence, online backup,
 // `SqlConn` polymorphism, `withTx` / `withSavepoint`, `RowDecoder`, `Generic ToRow`,
 // `sql.dsl` parameterized queries & upserts, `sql.migrate`, binary-safe BLOBs,
@@ -360,10 +360,10 @@ def checkMemJournal(memJPath: String): Result Void SqlErr = {
 }
 
 def testWalBackupAndGc(): Result Void String = {
-    let dbPath = "/tmp/geisha_sqlite_test_main.sqlite";
-    let bakPath = "/tmp/geisha_sqlite_test_backup.sqlite";
-    let unmigPath = "/tmp/geisha_sqlite_test_unmig.sqlite";
-    let memJPath = "/tmp/geisha_sqlite_test_memj.sqlite";
+    let dbPath = "/tmp/sidra_sqlite_test_main.sqlite";
+    let bakPath = "/tmp/sidra_sqlite_test_backup.sqlite";
+    let unmigPath = "/tmp/sidra_sqlite_test_unmig.sqlite";
+    let memJPath = "/tmp/sidra_sqlite_test_memj.sqlite";
     let _ = removeFile(dbPath);
     let _ = removeFile(dbPath + "-wal");
     let _ = removeFile(dbPath + "-shm");
@@ -414,7 +414,7 @@ verified def checkVerifiedConfigsAndHelpers(): Bool
 
 def testContractsRegression(): Result Void SqlErr = {
     checkSql(checkVerifiedConfigsAndHelpers(), "verified OpenConfig contracts failed")?;
-    let missingDbRes = openDbWith("/nonexistent_dir_geisha_test/db.sqlite", MkOpenConfig {
+    let missingDbRes = openDbWith("/nonexistent_dir_sidra_test/db.sqlite", MkOpenConfig {
         mode: ReadWrite,
         journal: JournalDelete,
         busyTimeoutMs: 100,
@@ -438,14 +438,14 @@ def runAll(): Result Void String = {
     mapSqlRes(testAdversarialEdges())?;
     testConcurrentForeignPtrAdoption()?;
     testWalBackupAndGc()?;
-    printLn("  [PASS] sqlite.gsa (SQLite " + ver + "): ForeignPtr RAII, WAL, backup, BLOB, RowDecoder, Generic ToRow, DSL, migrate, columnar, TSan-safe concurrency");
+    printLn("  [PASS] sqlite.sdr (SQLite " + ver + "): ForeignPtr RAII, WAL, backup, BLOB, RowDecoder, Generic ToRow, DSL, migrate, columnar, TSan-safe concurrency");
     Ok(())
 }
 
 def main(): Void = {
-    printLn("Running sqlite.gsa test suite...");
+    printLn("Running sqlite.sdr test suite...");
     match runAll() {
         Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
-        Ok(_) -> printLn("sqlite.gsa: all tests passed!"),
+        Ok(_) -> printLn("sqlite.sdr: all tests passed!"),
     }
 }

@@ -1,6 +1,6 @@
-# sqlite.gsa
+# sqlite.sdr
 
-Native SQLite3 bindings for Geisha (`sqlite` v0.1.0), implementing `sql.conn.SqlConn` via a thin GC-safe C11 shim (`native/gs_sqlite.c`) linked against system `libsqlite3` (`macOS` / `iOS` SDK built-in, `Linux` via `pkg-config sqlite3`).
+Native SQLite3 bindings for Sidra (`sqlite` v0.1.0), implementing `sql.conn.SqlConn` via a thin GC-safe C11 shim (`native/sdr_sqlite.c`) linked against system `libsqlite3` (`macOS` / `iOS` SDK built-in, `Linux` via `pkg-config sqlite3`).
 
 ## Highlights
 
@@ -10,7 +10,7 @@ Native SQLite3 bindings for Geisha (`sqlite` v0.1.0), implementing `sql.conn.Sql
 
 ## Example
 
-```geisha
+```sidra
 use sqlite.{
     withMemoryDb, withTx, execSimple, insertRow, queryNamed,
     ToRow, RowDecoder, (|>), succeed, col, colOpt, i64, text, float, (:=)
@@ -44,8 +44,8 @@ withMemoryDb((db) -> {
 ## Verification
 
 ```sh
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha check
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha doc sqlite >/dev/null
-MACOSX_DEPLOYMENT_TARGET=14.0 geisha test
-MACOSX_DEPLOYMENT_TARGET=14.0 GEISHA_GC_HEAP_WORDS=4096 geisha test
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra check
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra doc sqlite >/dev/null
+MACOSX_DEPLOYMENT_TARGET=14.0 sidra test
+MACOSX_DEPLOYMENT_TARGET=14.0 SIDRA_GC_HEAP_WORDS=4096 sidra test
 ```
